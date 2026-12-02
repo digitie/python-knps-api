@@ -62,6 +62,28 @@ KNPS는 현재 이 라이브러리에서 OpenAPI catalog를 제공하지 않는�
 - geometry 추출은 `client.files.extract_geometries(key, data, ...)` 또는 `await client.files.download_geometries(key, ...)`로 호출한다. CSV는 WKT 컬럼 또는 위경도 컬럼을 자동 감지한다.
 - geometry가 없는 통계/media dataset은 feature 본문에 섞지 않고 별도 timeseries/source link로 전달한다.
 
+## 형식 변경 감지 (2026-12-02)
+
+정규화는 header가 없으면 그 필드를 None(id는 행 hash)으로 둔다. 원천이 header 이름을 바꾸면
+오류 없이 모든 행이 비게 되므로(python-krex-api#22 휴게소 사고와 같은 부류), dataset마다
+"원천이 보내는 필드"를 `knps.records.PLACE_RECORD_SCHEMAS`·`GEO_RECORD_SCHEMAS`와
+`knps.place_shp.SHELTER_RECORD_SCHEMA`에 별칭 목록으로 선언한다. 파일(SHP는 Point 레이어) 하나의
+header 집합에 어떤 선언 필드의 별칭이 **하나도 없으면** `KnpsSchemaDriftError`
+(`KnpsParseError` 하위, `failure_kind="schema_drift"`)를 낸다. 예외에는 dataset key, 사라진 필드와
+그 별칭(`missing_fields`), 별칭에 안 맞는 header 최대 10개(`unmapped_keys`)만 싣고 값은 싣지 않는다.
+
+- 값이 빈 행은 정상이다(키 부재와 구분). 일부 행에만 key가 없는 것도 정상이다.
+- 선언 표는 2026-12-02 live 파일의 실제 header로 맞췄다(`tests/data/knps_live_headers_2026-12-02.json`,
+  header 이름만). 원천에 처음부터 없는 열(화장실·문화자원의 전화번호, 기상관측장비의 영문명·도로명)은
+  선언하지 않는다. 표에 없는 dataset(통계·LOD 목록)은 검사하지 않는다.
+- 선언 dataset의 파일에 데이터 행이 0개면 `KnpsParseError(failure_kind="empty")`다 — 빈 tuple을
+  성공으로 돌려주면 소비자의 snapshot 적재가 그 source를 통째로 은퇴시킬 수 있다.
+- 새 header가 생긴 것만으로는 실패하지 않는다.
+- 끄는 손잡이: `KnpsClient(schema_drift="warn")`은 `knps` logger 경고만 남기고 종전처럼 계속한다.
+  기본은 `"raise"`.
+- 알려진 공백: `knps_linear_facilities` geo record는 어느 선언 필드에도 맞지 않는다(SHP `시설명`·`라벨`·
+  bare `ID_CD` — geo 경로는 bare 영문 코드를 읽지 않아 source_id가 행 hash). 선언 표가 비어 있다.
+
 ## 제외/보류
 
 - 생태 연구용 식생도, 멸종위기종 서식지는 v1 feature provider 범위 밖이다. 보안/마스킹 정책이 먼저 필요하다.

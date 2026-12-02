@@ -84,7 +84,10 @@ async def test_read_place_records_offloads_normalization_to_thread(monkeypatch) 
     monkeypatch.setattr(files_module, "_read_place_records", _tracking)
 
     session = _FixedContentSession("이름,경도,위도\na,127.1,37.1\n".encode())
-    async with KnpsClient(session=session, max_rps=None) as client:  # type: ignore[arg-type]
+    # 최소 CSV라 실제 탐방안내소 header가 아니다 — 형식 변경 검사는 경고로만 둔다.
+    async with KnpsClient(  # type: ignore[arg-type]
+        session=session, max_rps=None, schema_drift="warn"
+    ) as client:
         await client.files.read_place_records("knps_visitor_centers")
 
     assert len(call_threads) == 1

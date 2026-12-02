@@ -71,7 +71,9 @@ async def _read(payload, **kwargs):
         return httpx.Response(200, content=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
-        async with KnpsClient(session=session, max_rps=None) as client:
+        # 합성 레이어는 실제 KNPS 필드 구성이 아니다(OBJECTID·KOR_NM만). 형식 변경 검사는
+        # test_schema_drift.py가 실제 header로 따로 본다 — 여기서는 경고로만 둔다.
+        async with KnpsClient(session=session, max_rps=None, schema_drift="warn") as client:
             return await client.files.read_place_records("knps_shelters", **kwargs)
 
 
@@ -389,7 +391,8 @@ async def test_other_dataset_keeps_existing_csv_member_selection():
         return httpx.Response(200, content=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
-        async with KnpsClient(session=session, max_rps=None) as client:
+        # 최소 CSV라 실제 탐방안내소 header가 아니다 — 형식 변경 검사는 경고로만 둔다.
+        async with KnpsClient(session=session, max_rps=None, schema_drift="warn") as client:
             rows = await client.files.read_place_records("knps_visitor_centers")
     assert len(rows) == 1
     assert rows[0].source_id == "A"
@@ -649,7 +652,8 @@ async def test_none_source_crs_csv_fallback_control_unchanged(dataset, zipped):
         return httpx.Response(200, content=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
-        async with KnpsClient(session=session, max_rps=None) as client:
+        # 최소 CSV라 실제 header가 아니다 — 형식 변경 검사는 경고로만 둔다.
+        async with KnpsClient(session=session, max_rps=None, schema_drift="warn") as client:
             rows = await client.files.read_place_records(dataset, source_crs=None)
     assert rows[0].source_id == "A"
     assert (rows[0].longitude, rows[0].latitude) == (127.5, 37.5)

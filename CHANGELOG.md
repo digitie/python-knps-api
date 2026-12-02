@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### 형식 변경 감지 (2026-12-02)
+
+- 원천 파일의 header 이름이 바뀌어 선언 필드의 별칭이 파일 전체에서 하나도 없으면
+  `KnpsSchemaDriftError`(`KnpsParseError` 하위, `failure_kind="schema_drift"`)를 낸다. 종전엔
+  오류 없이 그 필드가 모든 행에서 None이었다(탐방로는 코스 id 열이 사라지면 0건이 성공으로 나갔다).
+  값이 빈 행·일부 행의 키 부재는 정상이다. 예외에는 사라진 필드·별칭·낯선 header만 싣고 값은 싣지 않는다.
+- 선언 dataset의 파일이 데이터 행 0개면 `KnpsParseError(failure_kind="empty")`.
+- `KnpsClient(schema_drift="warn")`으로 경고만 남기게 낮출 수 있다(기본 `"raise"`).
+- **하류 영향:** 원천 형식이 바뀌면 `read_place_records`·`read_geo_records`가 예외를 낸다.
+  상세는 docs/knps-api.md "형식 변경 감지".
+
 ### 공원경계·한국보호지역 SHP (2026-11-27)
 
 - `knps_park_boundaries`(15017313)가 공원경계가 아니라 **3 km 버퍼**임을 카탈로그 설명에 적었다

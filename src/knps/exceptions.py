@@ -63,5 +63,34 @@ class KnpsParseError(KnpsApiError):
     """원격 응답을 파싱할 수 없을 때의 오류."""
 
 
+class KnpsSchemaDriftError(KnpsParseError):
+    """원천 파일의 형식이 바뀌어 선언된 필드의 header가 통째로 사라졌을 때의 오류.
+
+    ``missing_fields``는 사라진 record 필드 → 찾아본 header 별칭, ``unmapped_keys``는
+    파일에 있지만 어떤 별칭에도 맞지 않는 header(최대 몇 개)다. 값은 담지 않는다.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_fields: dict[str, tuple[str, ...]],
+        unmapped_keys: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
+        kwargs.setdefault("failure_kind", "schema_drift")
+        super().__init__(message, **kwargs)
+        self.missing_fields = missing_fields
+        self.unmapped_keys = unmapped_keys
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {
+            **super().metadata,
+            "missing_fields": self.missing_fields,
+            "unmapped_keys": self.unmapped_keys,
+        }
+
+
 class KnpsStorageError(KnpsApiError):
     """객체 저장소(S3/RustFS) 또는 로컬 스토리지 입출력 실패 시의 오류."""

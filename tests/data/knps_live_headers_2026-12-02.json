@@ -1,0 +1,220 @@
+{
+  "knps_visitor_centers": {
+    "path": "place_csv",
+    "headers": [
+      "관리번호(OBJECTID)",
+      "국립공원관리번호(ID_CD)",
+      "공원사무소코드(PO_CD)",
+      "분류코드(CLASS_CD)",
+      "일련번호(SEQNO)",
+      "명칭_한글(KOR_NM)",
+      "명칭_영어(ENG_NM)",
+      "주소_지번(LNM_ADRES)",
+      "주소_새주소(RDNMADR)",
+      "사용여부(USE_YN)",
+      "전화번호(TELNO)",
+      "고도(ELEVATION)",
+      "경도(LONGITUDE)",
+      "위도(LATITUDE)",
+      "심볼코드(SYMBOL_CD)"
+    ]
+  },
+  "knps_campgrounds": {
+    "path": "place_csv",
+    "headers": [
+      "관리번호(OBJECTID)",
+      "국립공원관리번호(ID_CD)",
+      "공원사무소코드(PO_CD)",
+      "분류코드(CLASS_CD)",
+      "일련번호(SEQNO)",
+      "명칭_한글(KOR_NM)",
+      "명칭_영어(ENG_NM)",
+      "주소_지번(LNM_ADRES)",
+      "주소_새주소(RDNMADR)",
+      "전화번호(TELNO)",
+      "야영동수(CMP_NUM)",
+      "야영료징수여부(CMP_CHR)",
+      "사용여부(USE_YN)",
+      "고도(ELEVATION)",
+      "경도(LONGITUDE)",
+      "위도(LATITUDE)",
+      "심볼코드(SYMBOL_CD)"
+    ]
+  },
+  "knps_restrooms": {
+    "path": "place_csv",
+    "headers": [
+      "관리번호(OBJECTID)",
+      "국립공원관리번호(ID_CD)",
+      "공원사무소코드(PO_CD)",
+      "분류코드(CLASS_CD)",
+      "일련번호(SEQNO)",
+      "명칭_한글(KOR_NM)",
+      "명칭_영어(ENG_NM)",
+      "주소_지번(LNM_ADRES)",
+      "주소_새주소(RDNMADR)",
+      "장애인화장실유무(DSPSN_TOIL)",
+      "사용여부(USE_YN)",
+      "고도(ELEVATION)",
+      "경도(LONGITUDE)",
+      "위도(LATITUDE)",
+      "심볼코드(SYMBOL_CD)"
+    ]
+  },
+  "knps_cultural_resources": {
+    "path": "place_csv",
+    "headers": [
+      "관리번호(OBJECTID)",
+      "국립공원관리번호(ID_CD)",
+      "공원사무소코드(PO_CD)",
+      "분류코드(CLASS_CD)",
+      "일련번호(SEQNO)",
+      "명칭_한글(KOR_NM)",
+      "명칭_영어(ENG_NM)",
+      "공원지구명(DSTRC_NM)",
+      "지정번호(APPN_NO)",
+      "수량_건(CRLTS_CO)",
+      "수량_점(CRLTS_QY)",
+      "면적(AREA)",
+      "주소_지번(LNM_ADRES)",
+      "주소_새주소(RDNMADR)",
+      "문화재구분(CRLTS_SE)",
+      "문화재분류(CRLTS_CL)",
+      "용도지구(SPCFC_NM)",
+      "시대구분(ERA_SE)",
+      "보존상태(PRSRV_SE)",
+      "소유자(OWNER_NM)",
+      "관리자(MNGR_NM)",
+      "모니터링(MNTRNG_YN)",
+      "탐방프로그램활용도(PROGRM_SE)",
+      "고도(ELEVATION)",
+      "경도(LONGITUDE)",
+      "위도(LATITUDE)",
+      "심볼코드(SYMBOL_CD)",
+      "소개(INTRO)"
+    ]
+  },
+  "knps_weather_stations": {
+    "path": "place_csv",
+    "headers": [
+      "번호(NO)",
+      "소속위치(STN_NAME)",
+      "아이디(STN_ID)",
+      "위도(LAT)",
+      "경도(LON)",
+      "높이(HT)",
+      "주소(ADDRESS)"
+    ]
+  },
+  "knps_trails": {
+    "path": "geo",
+    "headers": [
+      "구분",
+      "국립공원관리번호",
+      "공원사무소코드",
+      "분류코드",
+      "일련번호",
+      "코스ID",
+      "시작점_ID",
+      "종점_ID",
+      "탐방코스(한글)",
+      "탐방코스(영문)",
+      "상세구간",
+      "코스일정",
+      "가는시간(분)",
+      "오는시간(분)",
+      "위성수신대수(SAT_CNT_A)",
+      "위치정도저하율(PDOP_A)",
+      "수평정도저하율(HDOP_A)",
+      "수직위치정도저하율(VDOP_A)",
+      "3G 감도",
+      "사용여부",
+      "지리정보시스템 상 거리(m)",
+      "난이도",
+      "쉐입거리(Shape_Leng)",
+      "탐방로 통제여부",
+      "통제구간 설명",
+      "경도",
+      "위도"
+    ]
+  },
+  "knps_hazard_zones": {
+    "path": "geo",
+    "headers": [
+      "고유번호",
+      "GIS위치",
+      "국립공원코드",
+      "국립공원명",
+      "사무소코드",
+      "사무소명",
+      "명칭",
+      "타입코드",
+      "타입명",
+      "위험유형"
+    ]
+  },
+  "knps_park_boundaries": {
+    "path": "geo",
+    "headers": [
+      "NPK_CD",
+      "NPK_NM",
+      "CRT_YMD"
+    ]
+  },
+  "knps_protected_areas": {
+    "path": "geo",
+    "headers": [
+      "WDPAID",
+      "WDPA_PID",
+      "PA_DEF",
+      "NAME",
+      "ORIG_NAME",
+      "DESIG",
+      "DESIG_ENG",
+      "DESIG_TYPE",
+      "IUCN_CAT",
+      "INT_CRIT",
+      "MARINE",
+      "REP_M_AREA",
+      "GIS_M_AREA",
+      "REP_AREA",
+      "GIS_AREA",
+      "NO_TAKE",
+      "NO_TK_AREA",
+      "STATUS",
+      "STATUS_YR",
+      "GOV_TYPE",
+      "OWN_TYPE",
+      "MANG_AUTH",
+      "MANG_PLAN",
+      "VERIF",
+      "METADATAID",
+      "SUB_LOC",
+      "PARENT_ISO",
+      "ISO3"
+    ]
+  },
+  "knps_linear_facilities": {
+    "path": "geo",
+    "headers": [
+      "시설명",
+      "라벨",
+      "ID_CD"
+    ]
+  },
+  "knps_shelters": {
+    "path": "shelter_shp",
+    "headers": [
+      "fid",
+      "순번",
+      "사무소",
+      "시설물",
+      "위치.주",
+      "경도",
+      "위도",
+      "연면적.",
+      "시설물_",
+      "시공년"
+    ]
+  }
+}
