@@ -14,6 +14,9 @@
 - `KnpsClient(schema_drift="warn")`으로 경고만 남기게 낮출 수 있다(기본 `"raise"`).
 - **하류 영향:** 원천 형식이 바뀌면 `read_place_records`·`read_geo_records`가 예외를 낸다.
   상세는 docs/knps-api.md "형식 변경 감지".
+- SHP `.prj`가 있는데 해석하지 못하면 `KnpsParseError(failure_kind="crs")`를 낸다. 종전엔 좌표계
+  모름으로 보고 투영 좌표(미터)를 그대로 내보냈다. `source_crs`로 넘어설 수 있다. `.prj`가 아예 없는
+  경우는 종전대로 원본 좌표를 둔다.
 
 ### 공원경계·한국보호지역 SHP (2026-11-27)
 

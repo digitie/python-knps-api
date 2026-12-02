@@ -340,7 +340,7 @@ def _read_layer(
         if dbf is None:
             raise _error(dataset, "Point shelter layer requires a DBF sidecar")
         _validate_dbf(dataset, dbf, physical_count)
-        resolved = source_crs or _crs_from_prj(sibling(".prj"))
+        resolved = source_crs or _crs_from_prj(sibling(".prj"), dataset)
         if resolved is None:
             raise _error(dataset, "Point shelter layer requires valid PRJ or source_crs")
         transform = _build_transform(dataset, resolved, "EPSG:4326")

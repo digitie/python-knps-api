@@ -48,7 +48,7 @@ KNPS는 현재 이 라이브러리에서 OpenAPI catalog를 제공하지 않는�
 
 ## 공간데이터 처리 원칙
 
-- 원본 좌표계는 EPSG:5179 또는 5186일 수 있다. parser는 `source_crs`(또는 shapefile `.prj`)가 확인되면 WGS84로 재투영하고, `GeoFeatureCollection.source_crs`/`crs`에 원본·현재 좌표계를 함께 보존한다. 좌표계를 알 수 없으면 원본 좌표를 그대로 둔다.
+- 원본 좌표계는 EPSG:5179 또는 5186일 수 있다. parser는 `source_crs`(또는 shapefile `.prj`)가 확인되면 WGS84로 재투영하고, `GeoFeatureCollection.source_crs`/`crs`에 원본·현재 좌표계를 함께 보존한다. `.prj`도 `source_crs`도 없으면 원본 좌표를 그대로 둔다. `.prj`가 있는데 해석하지 못하면(깨진 WKT·빈 파일·`pyproj` 미설치) 원본 좌표를 경위도로 내보내지 않고 `KnpsParseError(failure_kind="crs")`를 낸다 — 틀린 좌표가 실패한 수집보다 나쁘다. 원천 좌표계를 아는 호출자는 `source_crs`로 넘어선다.
 - SHP 한글 인코딩은 `.cpg`(DBF code page 선언)가 있으면 그것을 따르고(`UTF-8`·`65001`·`ANSI 949`…),
   없거나 모르는 값이면 CP949로 읽는다. 한국보호지역 SHP는 `.cpg`로 UTF-8을 선언한다.
 - **`knps_park_boundaries`는 공원 경계가 아니다.** 원본 `BSI_NPK_BBNDR.shp.xml` 처리 이력에
