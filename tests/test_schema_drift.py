@@ -22,6 +22,8 @@ from knps.records import (
     GEO_RECORD_SCHEMAS,
     PLACE_RECORD_SCHEMAS,
     check_schema_drift,
+    live,
+    unverified,
 )
 
 LIVE_HEADERS: dict[str, dict[str, object]] = json.loads(
@@ -104,7 +106,8 @@ def test_live_geo_headers_pass(key: str) -> None:
     [(key, field) for key in PLACE_CSV for field in PLACE_RECORD_SCHEMAS[key]],
 )
 async def test_renamed_place_header_is_schema_drift(key: str, field: str) -> None:
-    codes, korean = PLACE_RECORD_SCHEMAS[key][field]
+    spec = PLACE_RECORD_SCHEMAS[key][field]
+    codes, korean = spec.codes, spec.names
     aliases = {code.upper() for code in codes} | set(korean)
     headers = _headers(key)
     renamed: list[str] = []
@@ -128,6 +131,7 @@ async def test_renamed_place_header_is_schema_drift(key: str, field: str) -> Non
     # 낯선 header는 최대 10개까지 싣는다(앞쪽 미매핑 열이 많으면 NEW_*가 잘릴 수 있다).
     assert 0 < len(error.unmapped_keys) <= 10
     assert "NEW_0" in error.unmapped_keys or len(error.unmapped_keys) == 10
+    assert error.unverified_fields == ()
     # 값은 메시지에 싣지 않는다.
     assert "127.5" not in str(error)
 
@@ -206,3 +210,71 @@ def test_no_rows_is_not_checked() -> None:
 def test_invalid_mode_is_rejected() -> None:
     with pytest.raises(ValueError, match="schema_drift"):
         KnpsClient(schema_drift="ignore")  # type: ignore[arg-type]
+
+
+# --- 적대 리뷰 반영(2026-12-02) ---------------------------------------------
+
+
+def test_every_declared_field_is_verified_from_a_live_file() -> None:
+    from knps.place_shp import SHELTER_RECORD_SCHEMA
+
+    tables = [
+        *PLACE_RECORD_SCHEMAS.values(),
+        *GEO_RECORD_SCHEMAS.values(),
+        SHELTER_RECORD_SCHEMA,
+    ]
+    assert all(spec.verified for table in tables for spec in table.values())
+
+
+def test_unverified_field_alone_only_warns(caplog: pytest.LogCaptureFixture) -> None:
+    schema = {
+        "name": live(("KOR_NM",), ()),
+        "tel": unverified(("TELNO",), (), "명세"),
+    }
+    with caplog.at_level(logging.WARNING, logger="knps"):
+        check_schema_drift("x", [["KOR_NM"]], schema, bare_codes=True)
+    assert "tel<-['TELNO'][미검증]" in caplog.text
+    with pytest.raises(KnpsSchemaDriftError) as caught:
+        check_schema_drift("x", [["OTHER"]], schema, bare_codes=True)
+    assert caught.value.unverified_fields == ("tel",)
+    assert set(caught.value.missing_fields) == {"name", "tel"}
+
+
+async def test_every_drift_is_logged_with_header_names_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    renamed = {"명칭_한글(KOR_NM)": "영문명(NAME_KO)"}
+    headers = [renamed.get(h, h) for h in _headers("knps_visitor_centers")]
+    with caplog.at_level(logging.WARNING, logger="knps"):
+        with pytest.raises(KnpsSchemaDriftError):
+            await _place("knps_visitor_centers", _csv(headers, [_point_row(headers)]))
+    assert "knps_visitor_centers schema drift" in caplog.text
+    assert "127.5" not in caplog.text
+
+
+async def test_headerless_csv_does_not_leak_first_row_values() -> None:
+    # header 행이 없으면 첫 데이터 행이 header 자리에 온다 — 그 값을 메시지에 싣지 않는다.
+    payload = "20101030001,동학사탐방안내소,127.2325631,36.3569579\nA,B,1,2\n".encode()
+    with pytest.raises(KnpsSchemaDriftError) as caught:
+        await _place("knps_visitor_centers", payload)
+    message = str(caught.value)
+    assert "동학사" not in message and "127.2325631" not in message
+    assert "header row looks like data" in message
+    assert caught.value.unmapped_keys == ()
+
+
+async def test_trails_with_blank_course_ids_fail_instead_of_zero_courses() -> None:
+    headers = _headers("knps_trails")
+    rows = []
+    for serial in range(3):
+        values = zip(headers, _point_row(headers), strict=True)
+        rows.append(
+            [
+                "" if h == "국립공원관리번호" else str(serial) if h == "일련번호" else v
+                for h, v in values
+            ]
+        )
+    with pytest.raises(KnpsParseError) as caught:
+        await _geo("knps_trails", _csv(headers, rows))
+    assert caught.value.failure_kind == "empty"
+    assert "3 vertex rows" in str(caught.value)

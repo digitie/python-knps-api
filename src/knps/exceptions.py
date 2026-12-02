@@ -67,7 +67,8 @@ class KnpsSchemaDriftError(KnpsParseError):
     """원천 파일의 형식이 바뀌어 선언된 필드의 header가 통째로 사라졌을 때의 오류.
 
     ``missing_fields``는 사라진 record 필드 → 찾아본 header 별칭, ``unmapped_keys``는
-    파일에 있지만 어떤 별칭에도 맞지 않는 header(최대 몇 개)다. 값은 담지 않는다.
+    파일에 있지만 어떤 별칭에도 맞지 않는 header(최대 몇 개), ``unverified_fields``는 사라진 필드 중
+    실측 없이 명세로만 아는 것이다. 값은 담지 않는다(header가 값처럼 보이면 header도 싣지 않는다).
     """
 
     def __init__(
@@ -76,12 +77,15 @@ class KnpsSchemaDriftError(KnpsParseError):
         *,
         missing_fields: dict[str, tuple[str, ...]],
         unmapped_keys: tuple[str, ...] = (),
+        unverified_fields: tuple[str, ...] = (),
         **kwargs: Any,
     ) -> None:
         kwargs.setdefault("failure_kind", "schema_drift")
         super().__init__(message, **kwargs)
         self.missing_fields = missing_fields
         self.unmapped_keys = unmapped_keys
+        # 사라진 필드 중 실측 없이 명세로만 아는 것(메시지의 ``[미검증]``).
+        self.unverified_fields = unverified_fields
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -89,6 +93,7 @@ class KnpsSchemaDriftError(KnpsParseError):
             **super().metadata,
             "missing_fields": self.missing_fields,
             "unmapped_keys": self.unmapped_keys,
+            "unverified_fields": self.unverified_fields,
         }
 
 

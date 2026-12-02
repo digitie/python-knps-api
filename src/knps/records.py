@@ -32,6 +32,7 @@ import hashlib
 import logging
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Literal
 
 from .exceptions import KnpsSchemaDriftError
@@ -301,33 +302,70 @@ def normalize_geo_record(
 SchemaDriftMode = Literal["raise", "warn"]
 SCHEMA_DRIFT_MODES: tuple[SchemaDriftMode, ...] = ("raise", "warn")
 
-FieldAliases = tuple[tuple[str, ...], tuple[str, ...]]
-"""(영문 코드 후보, 순한글/bare header 후보) — :meth:`HeaderIndex.lookup` 인자 그대로."""
+LIVE_2026_12_02 = "2026-12-02 live 다운로드 실측(tests/data/knps_live_headers_2026-12-02.json)"
 
 _LOGGER = logging.getLogger("knps")
 _MAX_UNMAPPED_KEYS = 10
 
-_PLACE_FIELD_ALIASES: dict[str, FieldAliases] = {
-    "source_id": (_SOURCE_ID_CODES, _SOURCE_ID_KOREAN),
-    "name": (_NAME_CODES, _NAME_KOREAN),
-    "name_en": (_NAME_EN_CODES, _NAME_EN_KOREAN),
-    "longitude": (_LONGITUDE_CODES, _LONGITUDE_KOREAN),
-    "latitude": (_LATITUDE_CODES, _LATITUDE_KOREAN),
-    "road_address": (_ROAD_ADDRESS_CODES, _ROAD_ADDRESS_KOREAN),
-    "jibun_address": (_JIBUN_ADDRESS_CODES, _JIBUN_ADDRESS_KOREAN),
-    "tel": (_TEL_CODES, _TEL_KOREAN),
-    "elevation": (_ELEVATION_CODES, _ELEVATION_KOREAN),
+
+@dataclass(frozen=True, slots=True)
+class SourceField:
+    """정규화가 읽는 원천 필드 하나: header 별칭과 그 근거.
+
+    ``codes``·``names``는 :meth:`HeaderIndex.lookup` 인자 그대로(영문 코드 후보, 순한글/bare header
+    후보)다. ``verified=True``는 실제 파일로 header가 온다는 것을 확인한 필드로, 사라지면 기본
+    raise다. ``verified=False``(명세·추정만)는 사라져도 경고만 낸다 — 지금 표의 필드는 모두
+    2026-12-02 실측이라 전부 ``verified=True``다. 미검증 필드를 검증으로 올리려면 실제 파일을 받아
+    header 이름을 ``tests/data``에 남기고 표에서 :func:`live`로 바꾼다.
+    """
+
+    codes: tuple[str, ...]
+    names: tuple[str, ...]
+    verified: bool
+    source: str
+
+    @property
+    def aliases(self) -> tuple[str, ...]:
+        return self.codes + self.names
+
+
+FieldAliases = SourceField
+"""호환 이름 — 표의 값은 :class:`SourceField`다."""
+
+
+def live(codes: tuple[str, ...], names: tuple[str, ...]) -> SourceField:
+    """실측 파일로 확인한 필드."""
+
+    return SourceField(codes, names, True, LIVE_2026_12_02)
+
+
+def unverified(codes: tuple[str, ...], names: tuple[str, ...], source: str) -> SourceField:
+    """명세·추정으로만 아는 필드(사라져도 경고만)."""
+
+    return SourceField(codes, names, False, source)
+
+
+_PLACE_FIELD_ALIASES: dict[str, SourceField] = {
+    "source_id": live(_SOURCE_ID_CODES, _SOURCE_ID_KOREAN),
+    "name": live(_NAME_CODES, _NAME_KOREAN),
+    "name_en": live(_NAME_EN_CODES, _NAME_EN_KOREAN),
+    "longitude": live(_LONGITUDE_CODES, _LONGITUDE_KOREAN),
+    "latitude": live(_LATITUDE_CODES, _LATITUDE_KOREAN),
+    "road_address": live(_ROAD_ADDRESS_CODES, _ROAD_ADDRESS_KOREAN),
+    "jibun_address": live(_JIBUN_ADDRESS_CODES, _JIBUN_ADDRESS_KOREAN),
+    "tel": live(_TEL_CODES, _TEL_KOREAN),
+    "elevation": live(_ELEVATION_CODES, _ELEVATION_KOREAN),
 }
 
 
-def _pick(*fields: str) -> dict[str, FieldAliases]:
+def _pick(*fields: str) -> dict[str, SourceField]:
     return {field: _PLACE_FIELD_ALIASES[field] for field in fields}
 
 
 _STANDARD_POINT = ("source_id", "name", "name_en", "longitude", "latitude")
 _STANDARD_ADDRESS = ("road_address", "jibun_address", "elevation")
 
-PLACE_RECORD_SCHEMAS: dict[str, dict[str, FieldAliases]] = {
+PLACE_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
     "knps_visitor_centers": _pick(*_STANDARD_POINT, *_STANDARD_ADDRESS, "tel"),
     "knps_campgrounds": _pick(*_STANDARD_POINT, *_STANDARD_ADDRESS, "tel"),
     # 화장실·문화자원 원천에는 전화번호 열이 처음부터 없다(2014 표준 point 중 이 둘만).
@@ -343,21 +381,21 @@ PLACE_RECORD_SCHEMAS: dict[str, dict[str, FieldAliases]] = {
 
 # geo 경로의 경위도는 geometry 대표점이다 — 경도/위도 열이 사라지면 geometry 추출이 이미
 # 실패하므로 여기서는 이름·id만 본다. geo 경로는 bare 영문 코드를 켜지 않는다(HeaderIndex 기본).
-GEO_RECORD_SCHEMAS: dict[str, dict[str, FieldAliases]] = {
+GEO_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
     # 탐방로는 국립공원관리번호로 vertex 행을 코스로 묶는다 — 이 열이 사라지면 모든 코스가
     # vertex 1개짜리가 되어 **0건**을 성공으로 돌려준다.
     "knps_trails": _pick("source_id", "name", "name_en"),
     "knps_hazard_zones": _pick("source_id", "name"),
     "knps_park_boundaries": {
-        "source_id": (_SOURCE_ID_CODES, _SOURCE_ID_KOREAN + _PARK_BOUNDARY_ID_HEADERS),
-        "name": (_NAME_CODES, _NAME_KOREAN + _PARK_BOUNDARY_NAME_HEADERS),
+        "source_id": live(_SOURCE_ID_CODES, _SOURCE_ID_KOREAN + _PARK_BOUNDARY_ID_HEADERS),
+        "name": live(_NAME_CODES, _NAME_KOREAN + _PARK_BOUNDARY_NAME_HEADERS),
     },
     # 보호지역은 WDPA id·이름이 있을 때만 WDPA 규칙을 탄다. 없으면 공용 후보로 떨어져 행 hash
     # id가 되므로 공용 별칭이 아니라 WDPA header만 선언한다.
     "knps_protected_areas": {
-        "source_id": ((), _WDPA_ID_HEADERS),
-        "name": ((), _WDPA_NAME_HEADERS),
-        "name_en": ((), _WDPA_NAME_EN_HEADERS),
+        "source_id": live((), _WDPA_ID_HEADERS),
+        "name": live((), _WDPA_NAME_HEADERS),
+        "name_en": live((), _WDPA_NAME_EN_HEADERS),
     },
     # 선형시설 SHP(시설명·라벨·ID_CD)는 지금도 어느 필드에도 맞지 않는다 — geo 경로가 bare
     # ``ID_CD``를 코드로 읽지 않아 source_id가 행 hash다. 검사할 선언 필드가 없다(빈 표).
@@ -374,10 +412,26 @@ def validate_schema_drift_mode(mode: str) -> SchemaDriftMode:
     return mode
 
 
+_DATA_LIKE = re.compile(
+    r"^[-+]?\d+(?:[.,]\d+)*$"  # 숫자(좌표·번호)
+    r"|^\d{4}[-./]\d{1,2}"  # 날짜
+    r"|^(?:POINT|LINESTRING|POLYGON|MULTI)\w*\s*\(",  # WKT
+    re.IGNORECASE,
+)
+_MAX_HEADER_LENGTH = 60
+
+
+def header_looks_like_data(header: str) -> bool:
+    """header 자리에 값이 온 것처럼 보이는가(header 행이 없는 CSV의 첫 데이터 행)."""
+
+    text = header.strip()
+    return bool(_DATA_LIKE.search(text)) or len(text) > _MAX_HEADER_LENGTH
+
+
 def check_schema_drift(
     dataset_key: str,
     header_sets: Iterable[Iterable[str]],
-    schema: Mapping[str, FieldAliases],
+    schema: Mapping[str, SourceField],
     *,
     bare_codes: bool = False,
     mode: SchemaDriftMode = "raise",
@@ -387,8 +441,10 @@ def check_schema_drift(
 
     ``header_sets``는 행마다의 key 모음이다(CSV/DBF는 모든 행이 같다). 행이 없으면 아무것도
     하지 않는다. 일부 행에만 key가 없는 것은 정상(희소 필드)이고, **모든 행에서** 별칭이 하나도
-    없을 때만 형식 변경이다. ``mode="raise"``면 :class:`KnpsSchemaDriftError`, ``"warn"``이면
-    ``knps`` logger에 경고만 남긴다. 메시지에는 header 이름만 싣고 값은 싣지 않는다.
+    없을 때만 형식 변경이다. 검증된 필드가 사라지면 ``mode``를 따르고(기본 raise —
+    :class:`KnpsSchemaDriftError`), 미검증 필드만 사라지면 항상 경고다. 모든 drift는 ``knps``
+    logger에 header 이름만으로 남는다. header 행이 값처럼 보이면(header 없는 CSV) 그 이름은
+    메시지에 싣지 않는다 — 첫 데이터 행의 값이기 때문이다.
     """
 
     keys: dict[str, None] = {}
@@ -401,35 +457,49 @@ def check_schema_drift(
         return
     index = HeaderIndex(keys, bare_codes=bare_codes)
     missing = {
-        field: codes + korean
-        for field, (codes, korean) in schema.items()
-        if not index.has(codes, korean)
+        field: spec.aliases
+        for field, spec in schema.items()
+        if not index.has(spec.codes, spec.names)
     }
     if not missing:
         return
-    unmapped = tuple(
-        key
-        for key in keys
-        if not key.startswith("__")
-        and not any(
-            HeaderIndex({key: None}, bare_codes=bare_codes).has(codes, korean)
-            for codes, korean in schema.values()
-        )
-    )[:_MAX_UNMAPPED_KEYS]
-    detail = "; ".join(f"{field}<-{list(aliases)}" for field, aliases in missing.items())
+    unverified_fields = tuple(field for field in missing if not schema[field].verified)
+    headerless = any(header_looks_like_data(key) for key in keys if not key.startswith("__"))
+    unmapped: tuple[str, ...] = ()
+    if not headerless:
+        unmapped = tuple(
+            key
+            for key in keys
+            if not key.startswith("__")
+            and not any(
+                HeaderIndex({key: None}, bare_codes=bare_codes).has(spec.codes, spec.names)
+                for spec in schema.values()
+            )
+        )[:_MAX_UNMAPPED_KEYS]
+    detail = "; ".join(
+        f"{field}<-{list(aliases)}" + ("[미검증]" if field in unverified_fields else "")
+        for field, aliases in missing.items()
+    )
+    unmapped_text = (
+        f"header row looks like data (headerless file?) — {len(keys)} column names withheld"
+        if headerless
+        else f"unmapped headers={list(unmapped)}"
+    )
     message = (
         f"KNPS dataset {dataset_key} schema drift: no header for declared fields "
-        f"({detail}) in any of {rows} rows; unmapped headers={list(unmapped)}"
+        f"({detail}) in any of {rows} rows; {unmapped_text}"
     )
-    if mode == "warn":
+    if mode == "warn" or len(unverified_fields) == len(missing):
         _LOGGER.warning(message)
         return
+    _LOGGER.error(message)
     raise KnpsSchemaDriftError(
         message,
         provider=provider,
         endpoint=dataset_key,
         missing_fields=missing,
         unmapped_keys=unmapped,
+        unverified_fields=unverified_fields,
     )
 
 

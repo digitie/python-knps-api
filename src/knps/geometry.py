@@ -23,6 +23,7 @@ from .models import (
     Geometry,
     GeometryType,
 )
+from .records import header_looks_like_data
 
 WGS84 = "EPSG:4326"
 
@@ -292,9 +293,14 @@ def _extract_from_csv_bytes(
     lat_index = _first_index(lowered, _LAT_HEADERS)
 
     if wkt_index is None and (lon_index is None or lat_index is None):
+        # header 행 자리에 값이 왔으면(header 없는 CSV) 그 값을 메시지에 싣지 않는다.
+        described = (
+            f"header row looks like data — {len(headers)} column names withheld"
+            if any(header_looks_like_data(header) for header in headers)
+            else f"headers={headers}"
+        )
         raise KnpsParseError(
-            f"no WKT or lon/lat columns found in CSV for dataset {dataset.key} "
-            f"(headers={headers})",
+            f"no WKT or lon/lat columns found in CSV for dataset {dataset.key} ({described})",
             provider=dataset.provider,
             endpoint=dataset.key,
             failure_kind="geometry",
@@ -552,19 +558,28 @@ def _dbf_encoding(cpg_bytes: bytes | None) -> str:
     return _CPG_ENCODINGS.get(declared, _DEFAULT_DBF_ENCODING)
 
 
+_WGS84_GEOGCS = re.compile(
+    r'^GEOGCS\[\s*"(?:GCS_WGS_1984|WGS 84|WGS84|WGS_1984)"', re.IGNORECASE
+)
+
+
 def _crs_from_prj(prj_bytes: bytes | None, dataset: FileDataset) -> str | None:
     """``.prj``의 좌표계. ``.prj``가 없으면 None(좌표계 모름)이다.
 
-    ``.prj``가 **있는데** 해석하지 못하면 원본 좌표를 그대로 두지 않고
+    ``.prj``가 **있는데** 해석하지 못하면(깨진 WKT·빈 파일) 원본 좌표를 그대로 두지 않고
     :class:`KnpsParseError`(``failure_kind="crs"``)를 낸다 — 투영 좌표(예: EPSG:5186 미터)를
-    경위도로 내보내는 틀린 좌표가 실패한 수집보다 나쁘다. ``pyproj``가 없어 해석할 수 없을 때도
-    같은 이유로 ``geo`` extra 안내 오류를 낸다.
+    경위도로 내보내는 틀린 좌표가 실패한 수집보다 나쁘다. 투영이 없는 WGS84 지리좌표
+    선언(``GEOGCS["GCS_WGS_1984"…]``, ``PROJCS`` 없음)은 ``pyproj`` 없이 ``EPSG:4326``으로 읽는다.
+    그 밖의 ``.prj``를 해석해야 하는데 ``pyproj``가 없으면 ``failure_kind="dependency"``다.
+    BOM이 붙은 ``.prj``(``utf-8-sig``)도 읽는다.
     """
 
     if prj_bytes is None:
         return None
+    text = prj_bytes.decode("utf-8-sig", errors="replace").strip()
+    if _WGS84_GEOGCS.match(text) and "PROJCS" not in text.upper():
+        return WGS84
     pyproj = _import_pyproj(dataset)
-    text = prj_bytes.decode("utf-8", errors="replace").strip()
     try:
         if not text:
             raise ValueError("empty .prj")

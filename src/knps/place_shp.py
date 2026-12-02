@@ -28,11 +28,12 @@ from .records import (
     _ROAD_ADDRESS_KOREAN,
     _SOURCE_ID_CODES,
     _SOURCE_ID_KOREAN,
-    FieldAliases,
     HeaderIndex,
     SchemaDriftMode,
+    SourceField,
     _strip_status_marker,
     check_schema_drift,
+    live,
     normalize_place_record,
 )
 
@@ -54,10 +55,10 @@ _SHELTER_LOCAL_ID_FIELDS = ("순번",)
 # 대피소 Point 레이어가 원천에서 받는다고 선언한 필드(공용 별칭 + 대피소 전용 별칭).
 # 2013 판(ID_CD·KOR_NM·LNM_ADRES/RDNMADR)과 2023 판(순번·시설물·위치.주) 모두 셋을 다 갖는다.
 # 경위도는 Point geometry에서 오므로 선언하지 않는다. 주소 열 하나가 도로명/지번 어느 쪽으로든 간다.
-SHELTER_RECORD_SCHEMA: dict[str, FieldAliases] = {
-    "source_id": (_SOURCE_ID_CODES, _SOURCE_ID_KOREAN + _SHELTER_LOCAL_ID_FIELDS),
-    "name": (_NAME_CODES, _NAME_KOREAN + _SHELTER_NAME_FIELDS),
-    "road_address|jibun_address": (
+SHELTER_RECORD_SCHEMA: dict[str, SourceField] = {
+    "source_id": live(_SOURCE_ID_CODES, _SOURCE_ID_KOREAN + _SHELTER_LOCAL_ID_FIELDS),
+    "name": live(_NAME_CODES, _NAME_KOREAN + _SHELTER_NAME_FIELDS),
+    "road_address|jibun_address": live(
         _ROAD_ADDRESS_CODES + _JIBUN_ADDRESS_CODES,
         _ROAD_ADDRESS_KOREAN + _JIBUN_ADDRESS_KOREAN + _SHELTER_ADDRESS_FIELDS,
     ),

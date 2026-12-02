@@ -191,7 +191,19 @@ def _normalize_geo_records(
         # trails류 CSV는 코스별 vertex 단위 행이라 행=POINT record가 된다
         # (#9 — knps_trails 실측 910,110 vertex 행). 카탈로그가 선언한
         # geometry 계약(LineString)에 맞게 source_id 단위로 조립한다.
-        return _assemble_line_records(records)
+        vertices = sum(1 for record in records if _POINT_WKT.match(record.geom_wkt))
+        assembled = _assemble_line_records(records)
+        if vertices and len(assembled) == len(records) - vertices:
+            # vertex 행은 있는데 코스가 하나도 안 묶였다 — 코스 id 열이 있어도 값이 전부 비면
+            # 행마다 hash id가 되어 모든 코스가 vertex 1개짜리다. 0건을 성공으로 넘기지 않는다.
+            raise KnpsParseError(
+                f"KNPS dataset {dataset.key}: {vertices} vertex rows but no course could be "
+                "assembled (course id column blank in every row?)",
+                provider=dataset.provider,
+                endpoint=dataset.key,
+                failure_kind="empty",
+            )
+        return assembled
     return tuple(records)
 
 

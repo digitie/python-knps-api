@@ -16,7 +16,11 @@
   상세는 docs/knps-api.md "형식 변경 감지".
 - SHP `.prj`가 있는데 해석하지 못하면 `KnpsParseError(failure_kind="crs")`를 낸다. 종전엔 좌표계
   모름으로 보고 투영 좌표(미터)를 그대로 내보냈다. `source_crs`로 넘어설 수 있다. `.prj`가 아예 없는
-  경우는 종전대로 원본 좌표를 둔다.
+  경우는 종전대로 원본 좌표를 둔다. `pyproj`가 없으면 `failure_kind="dependency"`. 투영 없는 WGS84
+  `.prj`는 `pyproj` 없이 읽고, BOM 붙은 `.prj`(`utf-8-sig`)도 읽는다.
+- 표 값을 `SourceField(codes, names, verified, source)`로 바꾸고(현재 전부 실측 `verified=True`),
+  예외에 `unverified_fields`를 더했다. 모든 drift를 `knps` logger에 남긴다. header 없는 CSV의 첫 행 값은
+  메시지에 싣지 않는다. 탐방로 vertex 행이 있는데 코스 0건이면 `failure_kind="empty"`.
 
 ### 공원경계·한국보호지역 SHP (2026-11-27)
 
