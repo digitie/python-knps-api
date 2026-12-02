@@ -187,6 +187,39 @@ def test_extract_geometries_explicit_source_crs_overrides_prj() -> None:
     assert feature.geometry.coordinates == (1000000.0, 2000000.0)
 
 
+def _with_prj(data: bytes, prj: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(buffer, "w") as archive:
+        for info in source.infolist():
+            archive.writestr(info.filename, source.read(info))
+        archive.writestr("park.prj", prj)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("prj", [b"not a coordinate system", b"", b"PROJCS[broken"])
+def test_extract_geometries_unparseable_prj_fails_instead_of_keeping_projected_coords(
+    prj: bytes,
+) -> None:
+    pytest.importorskip("shapefile")
+    pytest.importorskip("pyproj")
+    dataset = file_dataset("knps_park_boundaries")
+    data = _with_prj(_build_point_shapefile_zip(with_prj=False), prj)
+
+    # 해석 못 한 .prj 옆의 미터 좌표를 경위도로 내보내지 않는다.
+    with pytest.raises(KnpsParseError) as caught:
+        extract_geometries(dataset, data)
+    assert caught.value.failure_kind == "crs"
+    assert caught.value.endpoint == "knps_park_boundaries"
+
+    # 원천 좌표계를 아는 호출자는 source_crs로 넘어설 수 있다.
+    collection = extract_geometries(dataset, data, source_crs="EPSG:5179")
+    assert collection.source_crs == "EPSG:5179"
+    feature = collection.features[0]
+    assert feature.geometry is not None
+    lon, lat = feature.geometry.coordinates
+    assert 124.0 < lon < 132.0
+
+
 def test_geo_feature_collection_as_geojson_roundtrip() -> None:
     dataset = file_dataset("knps_visitor_centers")
     payload = "이름,경도,위도\n탐방안내소,127.5,37.5\n".encode("cp949")
@@ -308,3 +341,39 @@ def test_dbf_encoding_from_cpg(declared: bytes | None, expected: str) -> None:
     from knps.geometry import _dbf_encoding
 
     assert _dbf_encoding(declared) == expected
+
+
+def test_prj_with_utf8_bom_is_read() -> None:
+    pytest.importorskip("shapefile")
+    pyproj = pytest.importorskip("pyproj")
+    dataset = file_dataset("knps_park_boundaries")
+    prj = b"\xef\xbb\xbf" + pyproj.CRS.from_epsg(5179).to_wkt().encode()
+    data = _with_prj(_build_point_shapefile_zip(with_prj=False), prj)
+    collection = extract_geometries(dataset, data)
+    assert collection.source_crs == "EPSG:5179"
+
+
+def test_wgs84_geographic_prj_does_not_need_pyproj(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("shapefile")
+    import knps.geometry as geometry
+
+    def _no_pyproj(dataset: object) -> object:
+        raise KnpsParseError("no pyproj", failure_kind="dependency")
+
+    monkeypatch.setattr(geometry, "_import_pyproj", _no_pyproj)
+    dataset = file_dataset("knps_park_boundaries")
+    prj = (
+        b'GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],'
+        b'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]'
+    )
+    data = _with_prj(_build_point_shapefile_zip(with_prj=False), prj)
+    collection = extract_geometries(dataset, data)
+    assert collection.source_crs == "EPSG:4326"
+    assert collection.crs == "EPSG:4326"
+
+    # 투영 좌표계 .prj는 pyproj가 있어야 한다 — 없으면 dependency 오류(원본 좌표를 내보내지 않음).
+    projected = b'PROJCS["Korea_2000",GEOGCS["GCS_Korea_2000"]]'
+    with pytest.raises(KnpsParseError) as caught:
+        data = _with_prj(_build_point_shapefile_zip(with_prj=False), projected)
+        extract_geometries(dataset, data)
+    assert caught.value.failure_kind == "dependency"

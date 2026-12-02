@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
@@ -26,6 +27,10 @@ from .models import (
 )
 from .place_shp import read_shelter_shp
 from .records import (
+    GEO_RECORD_SCHEMAS,
+    PLACE_RECORD_SCHEMAS,
+    SchemaDriftMode,
+    check_schema_drift,
     geometry_to_wkt,
     normalize_geo_record,
     normalize_place_record,
@@ -91,8 +96,28 @@ def _assemble_line_records(
     return tuple(passthrough + assembled)
 
 
+def _require_rows(dataset: FileDataset, rows: int, schemas: Mapping[str, object]) -> None:
+    """형식을 선언한 dataset의 파일이 데이터 행 0개면 성공으로 넘기지 않는다.
+
+    검증된 직접 다운로드 파일이 빈 것은 정상 상태가 아니다(포털 오류 page·빈 갱신본).
+    빈 tuple을 돌려주면 소비자의 snapshot 적재가 그 source를 통째로 은퇴시킬 수 있다.
+    """
+
+    if rows == 0 and dataset.key in schemas:
+        raise KnpsParseError(
+            f"KNPS dataset {dataset.key} file has no data rows",
+            provider=dataset.provider,
+            endpoint=dataset.key,
+            failure_kind="empty",
+        )
+
+
 def _read_place_records(
-    dataset: FileDataset, data: bytes, *, source_crs: str | None = None
+    dataset: FileDataset,
+    data: bytes,
+    *,
+    source_crs: str | None = None,
+    schema_drift: SchemaDriftMode = "raise",
 ) -> tuple[KnpsPlaceRecord, ...]:
     """CSV 또는 대피소 SHP bytes를 typed place record로 정규화한다.
 
@@ -101,7 +126,9 @@ def _read_place_records(
     """
 
     if dataset.key == "knps_shelters":
-        shp_records = read_shelter_shp(dataset, data, source_crs=source_crs)
+        shp_records = read_shelter_shp(
+            dataset, data, source_crs=source_crs, schema_drift=schema_drift
+        )
         if shp_records is not None:
             return shp_records
 
@@ -113,11 +140,23 @@ def _read_place_records(
             failure_kind="geometry",
         )
     _member, rows = read_all_csv_rows(data)
+    _require_rows(dataset, len(rows), PLACE_RECORD_SCHEMAS)
+    check_schema_drift(
+        dataset.key,
+        rows,
+        PLACE_RECORD_SCHEMAS.get(dataset.key, {}),
+        mode=schema_drift,
+        provider=dataset.provider,
+    )
     return tuple(normalize_place_record(dataset.key, row) for row in rows)
 
 
 def _normalize_geo_records(
-    dataset: FileDataset, collection: GeoFeatureCollection
+    dataset: FileDataset,
+    collection: GeoFeatureCollection,
+    *,
+    schema_drift: SchemaDriftMode = "raise",
+    max_features: int | None = None,
 ) -> tuple[KnpsGeoRecord, ...]:
     """geometry feature를 typed geo record로 정규화하고 필요시 조립한다 (동기, CPU-bound).
 
@@ -127,6 +166,15 @@ def _normalize_geo_records(
     무거울 수 있다.
     """
 
+    if max_features != 0:
+        _require_rows(dataset, len(collection.features), GEO_RECORD_SCHEMAS)
+    check_schema_drift(
+        dataset.key,
+        (feature.as_dict for feature in collection.features),
+        GEO_RECORD_SCHEMAS.get(dataset.key, {}),
+        mode=schema_drift,
+        provider=dataset.provider,
+    )
     records: list[KnpsGeoRecord] = []
     for feature in collection.features:
         if feature.geometry is None:
@@ -143,7 +191,19 @@ def _normalize_geo_records(
         # trails류 CSV는 코스별 vertex 단위 행이라 행=POINT record가 된다
         # (#9 — knps_trails 실측 910,110 vertex 행). 카탈로그가 선언한
         # geometry 계약(LineString)에 맞게 source_id 단위로 조립한다.
-        return _assemble_line_records(records)
+        vertices = sum(1 for record in records if _POINT_WKT.match(record.geom_wkt))
+        assembled = _assemble_line_records(records)
+        if vertices and len(assembled) == len(records) - vertices:
+            # vertex 행은 있는데 코스가 하나도 안 묶였다 — 코스 id 열이 있어도 값이 전부 비면
+            # 행마다 hash id가 되어 모든 코스가 vertex 1개짜리다. 0건을 성공으로 넘기지 않는다.
+            raise KnpsParseError(
+                f"KNPS dataset {dataset.key}: {vertices} vertex rows but no course could be "
+                "assembled (course id column blank in every row?)",
+                provider=dataset.provider,
+                endpoint=dataset.key,
+                failure_kind="empty",
+            )
+        return assembled
     return tuple(records)
 
 
@@ -164,6 +224,9 @@ class _FileClient(Protocol):
 
     @property
     def config(self) -> KnpsConfig: ...
+
+    @property
+    def schema_drift(self) -> SchemaDriftMode: ...
 
 
 class FileDataNamespace:
@@ -436,7 +499,11 @@ class FileDataNamespace:
         dataset = file_dataset(key)
         data = await self._fetch_dataset_bytes(dataset, max_bytes=max_bytes)
         return await asyncio.to_thread(
-            _read_place_records, dataset, data, source_crs=source_crs
+            _read_place_records,
+            dataset,
+            data,
+            source_crs=source_crs,
+            schema_drift=self._client.schema_drift,
         )
 
     async def read_geo_records(
@@ -464,4 +531,10 @@ class FileDataNamespace:
             max_bytes=max_bytes,
         )
         dataset = file_dataset(key)
-        return await asyncio.to_thread(_normalize_geo_records, dataset, collection)
+        return await asyncio.to_thread(
+            _normalize_geo_records,
+            dataset,
+            collection,
+            schema_drift=self._client.schema_drift,
+            max_features=max_features,
+        )

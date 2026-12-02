@@ -31,6 +31,7 @@ from .exceptions import (
     KnpsParseError,
     KnpsRateLimitError,
     KnpsRequestError,
+    KnpsSchemaDriftError,
     KnpsServerError,
     KnpsStorageError,
 )
@@ -81,6 +82,7 @@ __all__ = [
     "KnpsPlaceRecord",
     "KnpsRateLimitError",
     "KnpsRequestError",
+    "KnpsSchemaDriftError",
     "KnpsServerError",
     "KnpsStorageError",
     "OperationParam",

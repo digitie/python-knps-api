@@ -23,6 +23,7 @@ from .models import (
     Geometry,
     GeometryType,
 )
+from .records import header_looks_like_data
 
 WGS84 = "EPSG:4326"
 
@@ -61,7 +62,8 @@ def extract_geometries(
     - 그 외에는 CSV의 WKT 컬럼 또는 위경도 컬럼에서 geometry를 만든다.
 
     ``source_crs``가 명시되거나 ``.prj``에서 감지되고, ``target_crs``와 다르면
-    ``pyproj``로 좌표를 재투영한다. 좌표계를 알 수 없으면 원본 좌표를 그대로 둔다.
+    ``pyproj``로 좌표를 재투영한다. ``.prj``도 ``source_crs``도 없으면 원본 좌표를 그대로
+    둔다. ``.prj``가 있는데 해석하지 못하면 ``KnpsParseError(failure_kind="crs")``를 낸다.
 
     ``truncated``는 호출자가 ``max_bytes``로 다운로드를 일부러 잘랐는지 여부를
     그대로 전달하는 값이다 — 잘린 bytes에서 추출한 feature 집합이 원본
@@ -179,7 +181,7 @@ def _extract_from_shapefile(
     if prj_io is not None:
         prj_bytes = prj_io.getvalue()
 
-    resolved_source = source_crs or _crs_from_prj(prj_bytes)
+    resolved_source = source_crs or _crs_from_prj(prj_bytes, dataset)
 
     cpg_io = _sibling(".cpg")
     reader_kwargs: dict[str, object] = {
@@ -291,9 +293,14 @@ def _extract_from_csv_bytes(
     lat_index = _first_index(lowered, _LAT_HEADERS)
 
     if wkt_index is None and (lon_index is None or lat_index is None):
+        # header 행 자리에 값이 왔으면(header 없는 CSV) 그 값을 메시지에 싣지 않는다.
+        described = (
+            f"header row looks like data — {len(headers)} column names withheld"
+            if any(header_looks_like_data(header) for header in headers)
+            else f"headers={headers}"
+        )
         raise KnpsParseError(
-            f"no WKT or lon/lat columns found in CSV for dataset {dataset.key} "
-            f"(headers={headers})",
+            f"no WKT or lon/lat columns found in CSV for dataset {dataset.key} ({described})",
             provider=dataset.provider,
             endpoint=dataset.key,
             failure_kind="geometry",
@@ -551,20 +558,40 @@ def _dbf_encoding(cpg_bytes: bytes | None) -> str:
     return _CPG_ENCODINGS.get(declared, _DEFAULT_DBF_ENCODING)
 
 
-def _crs_from_prj(prj_bytes: bytes | None) -> str | None:
-    if not prj_bytes:
+_WGS84_GEOGCS = re.compile(
+    r'^GEOGCS\[\s*"(?:GCS_WGS_1984|WGS 84|WGS84|WGS_1984)"', re.IGNORECASE
+)
+
+
+def _crs_from_prj(prj_bytes: bytes | None, dataset: FileDataset) -> str | None:
+    """``.prj``의 좌표계. ``.prj``가 없으면 None(좌표계 모름)이다.
+
+    ``.prj``가 **있는데** 해석하지 못하면(깨진 WKT·빈 파일) 원본 좌표를 그대로 두지 않고
+    :class:`KnpsParseError`(``failure_kind="crs"``)를 낸다 — 투영 좌표(예: EPSG:5186 미터)를
+    경위도로 내보내는 틀린 좌표가 실패한 수집보다 나쁘다. 투영이 없는 WGS84 지리좌표
+    선언(``GEOGCS["GCS_WGS_1984"…]``, ``PROJCS`` 없음)은 ``pyproj`` 없이 ``EPSG:4326``으로 읽는다.
+    그 밖의 ``.prj``를 해석해야 하는데 ``pyproj``가 없으면 ``failure_kind="dependency"``다.
+    BOM이 붙은 ``.prj``(``utf-8-sig``)도 읽는다.
+    """
+
+    if prj_bytes is None:
         return None
+    text = prj_bytes.decode("utf-8-sig", errors="replace").strip()
+    if _WGS84_GEOGCS.match(text) and "PROJCS" not in text.upper():
+        return WGS84
+    pyproj = _import_pyproj(dataset)
     try:
-        from pyproj import CRS
-    except ModuleNotFoundError:
-        return None
-    text = prj_bytes.decode("utf-8", errors="replace").strip()
-    if not text:
-        return None
-    try:
-        crs = CRS.from_wkt(text)
-    except Exception:
-        return None
+        if not text:
+            raise ValueError("empty .prj")
+        crs = pyproj.CRS.from_wkt(text)
+    except Exception as error:  # pyproj.exceptions.CRSError 외 해석 실패 전부
+        raise KnpsParseError(
+            f"could not parse .prj coordinate system for dataset {dataset.key}; "
+            "refusing to emit unprojected coordinates (pass source_crs to override)",
+            provider=dataset.provider,
+            endpoint=dataset.key,
+            failure_kind="crs",
+        ) from error
     epsg = crs.to_epsg()
     return f"EPSG:{epsg}" if epsg is not None else text
 

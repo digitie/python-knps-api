@@ -48,7 +48,7 @@ KNPS는 현재 이 라이브러리에서 OpenAPI catalog를 제공하지 않는�
 
 ## 공간데이터 처리 원칙
 
-- 원본 좌표계는 EPSG:5179 또는 5186일 수 있다. parser는 `source_crs`(또는 shapefile `.prj`)가 확인되면 WGS84로 재투영하고, `GeoFeatureCollection.source_crs`/`crs`에 원본·현재 좌표계를 함께 보존한다. 좌표계를 알 수 없으면 원본 좌표를 그대로 둔다.
+- 원본 좌표계는 EPSG:5179 또는 5186일 수 있다. parser는 `source_crs`(또는 shapefile `.prj`)가 확인되면 WGS84로 재투영하고, `GeoFeatureCollection.source_crs`/`crs`에 원본·현재 좌표계를 함께 보존한다. `.prj`도 `source_crs`도 없으면 원본 좌표를 그대로 둔다. `.prj`가 있는데 해석하지 못하면(깨진 WKT·빈 파일) 원본 좌표를 경위도로 내보내지 않고 `KnpsParseError(failure_kind="crs")`를 낸다. 해석에 `pyproj`가 필요한데 없으면 `failure_kind="dependency"`다. 투영 없는 WGS84 지리좌표 `.prj`(`GEOGCS["GCS_WGS_1984"…]`)는 `pyproj` 없이 `EPSG:4326`으로 읽고, BOM 붙은 `.prj`(`utf-8-sig`)도 읽는다 — 틀린 좌표가 실패한 수집보다 나쁘다. 원천 좌표계를 아는 호출자는 `source_crs`로 넘어선다.
 - SHP 한글 인코딩은 `.cpg`(DBF code page 선언)가 있으면 그것을 따르고(`UTF-8`·`65001`·`ANSI 949`…),
   없거나 모르는 값이면 CP949로 읽는다. 한국보호지역 SHP는 `.cpg`로 UTF-8을 선언한다.
 - **`knps_park_boundaries`는 공원 경계가 아니다.** 원본 `BSI_NPK_BBNDR.shp.xml` 처리 이력에
@@ -61,6 +61,36 @@ KNPS는 현재 이 라이브러리에서 OpenAPI catalog를 제공하지 않는�
 - ZIP 내부에 CSV와 shapefile이 함께 있으면 record 식별자는 shapefile attribute를 우선하고, CSV는 부가 필드 보강에 사용한다.
 - geometry 추출은 `client.files.extract_geometries(key, data, ...)` 또는 `await client.files.download_geometries(key, ...)`로 호출한다. CSV는 WKT 컬럼 또는 위경도 컬럼을 자동 감지한다.
 - geometry가 없는 통계/media dataset은 feature 본문에 섞지 않고 별도 timeseries/source link로 전달한다.
+
+## 형식 변경 감지 (2026-12-02)
+
+정규화는 header가 없으면 그 필드를 None(id는 행 hash)으로 둔다. 원천이 header 이름을 바꾸면
+오류 없이 모든 행이 비게 되므로(python-krex-api#22 휴게소 사고와 같은 부류), dataset마다
+"원천이 보내는 필드"를 `knps.records.PLACE_RECORD_SCHEMAS`·`GEO_RECORD_SCHEMAS`와
+`knps.place_shp.SHELTER_RECORD_SCHEMA`에 별칭 목록으로 선언한다. 파일(SHP는 Point 레이어) 하나의
+header 집합에 어떤 선언 필드의 별칭이 **하나도 없으면** `KnpsSchemaDriftError`
+(`KnpsParseError` 하위, `failure_kind="schema_drift"`)를 낸다. 예외에는 dataset key, 사라진 필드와
+그 별칭(`missing_fields`), 별칭에 안 맞는 header 최대 10개(`unmapped_keys`)만 싣고 값은 싣지 않는다.
+
+- 값이 빈 행은 정상이다(키 부재와 구분). 일부 행에만 key가 없는 것도 정상이다.
+- 선언 표는 2026-12-02 live 파일의 실제 header로 맞췄다(`tests/data/knps_live_headers_2026-12-02.json`,
+  header 이름만). 원천에 처음부터 없는 열(화장실·문화자원의 전화번호, 기상관측장비의 영문명·도로명)은
+  선언하지 않는다. 표에 없는 dataset(통계·LOD 목록)은 검사하지 않는다.
+- 선언 dataset의 파일에 데이터 행이 0개면 `KnpsParseError(failure_kind="empty")`다 — 빈 tuple을
+  성공으로 돌려주면 소비자의 snapshot 적재가 그 source를 통째로 은퇴시킬 수 있다.
+- 새 header가 생긴 것만으로는 실패하지 않는다.
+- 표의 각 필드는 `SourceField(codes, names, verified, source)`다(krforest·khoa 등과 같은 API). 지금 표의
+  필드는 모두 2026-12-02 실측이라 `verified=True`다. `verified=False` 필드만 사라지면 경고만 내고, 검증
+  필드와 함께 사라지면 예외 메시지에 `[미검증]`, 속성 `unverified_fields`로 싣는다. 승격은 실제 파일의
+  header 이름을 `tests/data`에 남기고 표에서 `live(...)`로 바꾸는 것이다.
+- 모든 drift(경고·예외)는 `knps` logger에 header 이름만으로 남는다. header 행이 값처럼 보이면(숫자·날짜·
+  WKT·60자 초과 — header 없는 CSV) 첫 데이터 행의 값이므로 이름을 싣지 않고 열 수만 적는다.
+- 탐방로(`knps_trails`)는 vertex 행이 있는데 코스가 하나도 묶이지 않으면(코스 id 열은 있으나 값이 전부
+  빔) `KnpsParseError(failure_kind="empty")`다.
+- 끄는 손잡이: `KnpsClient(schema_drift="warn")`은 `knps` logger 경고만 남기고 종전처럼 계속한다.
+  기본은 `"raise"`.
+- 알려진 공백: `knps_linear_facilities` geo record는 어느 선언 필드에도 맞지 않는다(SHP `시설명`·`라벨`·
+  bare `ID_CD` — geo 경로는 bare 영문 코드를 읽지 않아 source_id가 행 hash). 선언 표가 비어 있다.
 
 ## 제외/보류
 

@@ -22,19 +22,20 @@ from pyproj import CRS
 
 from knps import KnpsClient
 from knps.catalog import file_dataset
-from knps.exceptions import KnpsParseError
+from knps.exceptions import KnpsParseError, KnpsSchemaDriftError
+from knps.records import SchemaDriftMode
 
 FIXTURES = Path(__file__).parent / "fixtures" / "shelters"
 CURRENT = FIXTURES / "knps_shelters_20230928_FILE_000000003681543.zip"
 LEGACY = FIXTURES / "knps_shelters_20131102_FILE_000000000377005.zip"
 
 
-async def _read(payload: bytes):
+async def _read(payload: bytes, schema_drift: SchemaDriftMode = "raise"):
     def respond(request):
         return httpx.Response(200, content=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as session:
-        async with KnpsClient(session=session, max_rps=None) as client:
+        async with KnpsClient(session=session, max_rps=None, schema_drift=schema_drift) as client:
             return await client.files.read_place_records("knps_shelters")
 
 
@@ -140,8 +141,11 @@ def _utf8_layer(field_name: bytes, value: str = "대피소") -> dict[str, bytes]
     shp, shx, dbf = io.BytesIO(), io.BytesIO(), io.BytesIO()
     with shapefile.Writer(shp=shp, shx=shx, dbf=dbf, encoding="utf-8") as writer:
         writer.field("PLACEHOLD", "C", size=40)
+        # 이름 외의 선언 필드(로컬 id·주소)는 갖춰 둔다 — 형식 변경 검사가 이름만 보게.
+        writer.field("SEQNO", "N", size=4)
+        writer.field("LNM_ADRES", "C", size=80)
         writer.point(127.5, 37.5)
-        writer.record(value)
+        writer.record(value, 1, "전라남도 구례군 산동면 좌사리 산110-6")
     raw = bytearray(dbf.getvalue())
     raw[32:43] = field_name.ljust(11, b"\0")[:11]
     return {
@@ -168,8 +172,18 @@ async def test_invalid_bytes_inside_a_field_name_still_fail():
 
 async def test_unrecognized_shelter_schema_fails_loudly_with_field_names():
     entries = _utf8_layer(b"NOTANAME")
-    with pytest.raises(KnpsParseError, match=r"no recognizable shelter name.*NOTANAME"):
+    # 이름 header가 통째로 사라진 것은 형식 변경이다 — 낯선 header를 같이 싣는다.
+    with pytest.raises(KnpsSchemaDriftError, match=r"name<-.*NOTANAME") as caught:
         await _read(_zip(entries))
+    assert set(caught.value.missing_fields) == {"name"}
+    assert caught.value.unmapped_keys == ("NOTANAME",)
+
+
+async def test_unrecognized_shelter_name_without_drift_check_still_fails_loudly():
+    # 형식 변경 검사를 경고로 낮춰도 이름 없는 대피소 N건을 성공으로 넘기지 않는다.
+    entries = _utf8_layer(b"NOTANAME")
+    with pytest.raises(KnpsParseError, match=r"no recognizable shelter name.*NOTANAME"):
+        await _read(_zip(entries), schema_drift="warn")
 
 
 def test_catalog_points_at_current_verified_shp_release():

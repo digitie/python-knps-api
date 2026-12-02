@@ -10,6 +10,7 @@ from .catalog import catalog_entries
 from .config import KnpsConfig
 from .files import FileDataNamespace
 from .models import CatalogEntry, FileDataset
+from .records import SchemaDriftMode, validate_schema_drift_mode
 
 
 class KnpsClient:
@@ -21,12 +22,19 @@ class KnpsClient:
         timeout: float | str | None = None,
         max_rps: float | str | None = None,
         session: AsyncSessionLike | None = None,
+        schema_drift: SchemaDriftMode = "raise",
     ) -> None:
+        """``schema_drift``: 원천 header가 바뀌어 선언 필드가 통째로 사라졌을 때의 처리.
+
+        기본 ``"raise"``는 :class:`~knps.exceptions.KnpsSchemaDriftError`, ``"warn"``은
+        ``knps`` logger 경고만 남기고 종전처럼 None 필드로 계속한다.
+        """
         self.config = KnpsConfig.from_env(
             timeout=timeout,
             max_rps=max_rps,
         )
         self.timeout = self.config.timeout
+        self.schema_drift: SchemaDriftMode = validate_schema_drift_mode(schema_drift)
         self._http = KnpsHttp(
             timeout=self.timeout,
             session=session,

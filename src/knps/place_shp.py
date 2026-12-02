@@ -19,7 +19,23 @@ from .artifacts import _decode_zip_member_name
 from .exceptions import KnpsParseError
 from .geometry import _build_transform, _crs_from_prj, _import_pyshp, _stringify
 from .models import FileDataset, KnpsPlaceRecord
-from .records import HeaderIndex, _strip_status_marker, normalize_place_record
+from .records import (
+    _JIBUN_ADDRESS_CODES,
+    _JIBUN_ADDRESS_KOREAN,
+    _NAME_CODES,
+    _NAME_KOREAN,
+    _ROAD_ADDRESS_CODES,
+    _ROAD_ADDRESS_KOREAN,
+    _SOURCE_ID_CODES,
+    _SOURCE_ID_KOREAN,
+    HeaderIndex,
+    SchemaDriftMode,
+    SourceField,
+    _strip_status_marker,
+    check_schema_drift,
+    live,
+    normalize_place_record,
+)
 
 # 중첩 ZIP 자체와 그 내용은 각각 누적 계산한다.
 _MAX_DEPTH = 3
@@ -36,6 +52,17 @@ _SHELTER_NAME_FIELDS = ("시설물명", "시설물")
 _SHELTER_ADDRESS_FIELDS = ("위치.주소", "위치.주")
 # 파일 로컬 일련번호다. 전역 ID가 아니므로 아래에서 멤버 범위로 hash한다.
 _SHELTER_LOCAL_ID_FIELDS = ("순번",)
+# 대피소 Point 레이어가 원천에서 받는다고 선언한 필드(공용 별칭 + 대피소 전용 별칭).
+# 2013 판(ID_CD·KOR_NM·LNM_ADRES/RDNMADR)과 2023 판(순번·시설물·위치.주) 모두 셋을 다 갖는다.
+# 경위도는 Point geometry에서 오므로 선언하지 않는다. 주소 열 하나가 도로명/지번 어느 쪽으로든 간다.
+SHELTER_RECORD_SCHEMA: dict[str, SourceField] = {
+    "source_id": live(_SOURCE_ID_CODES, _SOURCE_ID_KOREAN + _SHELTER_LOCAL_ID_FIELDS),
+    "name": live(_NAME_CODES, _NAME_KOREAN + _SHELTER_NAME_FIELDS),
+    "road_address|jibun_address": live(
+        _ROAD_ADDRESS_CODES + _JIBUN_ADDRESS_CODES,
+        _ROAD_ADDRESS_KOREAN + _JIBUN_ADDRESS_KOREAN + _SHELTER_ADDRESS_FIELDS,
+    ),
+}
 # 도로명주소: 도로명(…로/…길, "번길" 포함) 뒤에 건물번호가 온다. 지번의 "산 1-12"와 구분된다.
 _ROAD_ADDRESS = re.compile(r"[가-힣0-9](?:로|길)\s*\d")
 
@@ -206,7 +233,11 @@ def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
 
 
 def read_shelter_shp(
-    dataset: FileDataset, data: bytes, *, source_crs: str | None = None
+    dataset: FileDataset,
+    data: bytes,
+    *,
+    source_crs: str | None = None,
+    schema_drift: SchemaDriftMode = "raise",
 ) -> tuple[KnpsPlaceRecord, ...] | None:
     """SHP가 없으면 None(CSV 기존 경로), 있으면 모든 중첩 Point를 반환한다.
 
@@ -252,6 +283,7 @@ def read_shelter_shp(
                         budget,
                         source_crs=source_crs,
                         fields_seen=fields_seen,
+                        schema_drift=schema_drift,
                     )
                     for record in layer:
                         if record.source_id in identities:
@@ -289,6 +321,7 @@ def _read_layer(
     *,
     source_crs: str | None,
     fields_seen: set[str],
+    schema_drift: SchemaDriftMode = "raise",
 ) -> list[KnpsPlaceRecord]:
     shapefile = _import_pyshp(dataset)
     shp = _read_member(archive, names[name.casefold()])
@@ -308,7 +341,7 @@ def _read_layer(
         if dbf is None:
             raise _error(dataset, "Point shelter layer requires a DBF sidecar")
         _validate_dbf(dataset, dbf, physical_count)
-        resolved = source_crs or _crs_from_prj(sibling(".prj"))
+        resolved = source_crs or _crs_from_prj(sibling(".prj"), dataset)
         if resolved is None:
             raise _error(dataset, "Point shelter layer requires valid PRJ or source_crs")
         transform = _build_transform(dataset, resolved, "EPSG:4326")
@@ -391,6 +424,15 @@ def _read_layer(
                 )
             if shape_count != physical_count or shape_count != reader.numRecords:
                 raise _error(dataset, "shelter SHP/DBF record count mismatch")
+            # DBF의 모든 행은 같은 필드를 갖는다 — 레이어(=응답 한 벌)마다 한 번 본다.
+            check_schema_drift(
+                dataset.key,
+                [fields] if records else [],
+                SHELTER_RECORD_SCHEMA,
+                bare_codes=True,
+                mode=schema_drift,
+                provider=dataset.provider,
+            )
             return records
     except KnpsParseError:
         raise
