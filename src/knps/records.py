@@ -384,7 +384,14 @@ PLACE_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
 GEO_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
     # 탐방로는 국립공원관리번호로 vertex 행을 코스로 묶는다 — 이 열이 사라지면 모든 코스가
     # vertex 1개짜리가 되어 **0건**을 성공으로 돌려준다.
-    "knps_trails": _pick("source_id", "name", "name_en"),
+    # 구간 자연키 세 열(공원사무소·분류·일련번호)은 관리번호가 뭉개진 행을 구간별로 다시 묶는
+    # 근거다(files.LINE_SEGMENT_KEY_HEADERS) — 사라지면 그 행들이 공원 전체를 훑는 한 선이 된다.
+    "knps_trails": {
+        **_pick("source_id", "name", "name_en"),
+        "park_office_code": live((), ("공원사무소코드",)),
+        "class_code": live((), ("분류코드",)),
+        "serial": live((), ("일련번호",)),
+    },
     "knps_hazard_zones": _pick("source_id", "name"),
     "knps_park_boundaries": {
         "source_id": live(_SOURCE_ID_CODES, _SOURCE_ID_KOREAN + _PARK_BOUNDARY_ID_HEADERS),

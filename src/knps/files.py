@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import logging
+import math
 import os
 import re
 import urllib.parse
@@ -59,36 +62,182 @@ _POINT_WKT = re.compile(
 )
 
 
+LINE_SEGMENT_KEY_HEADERS: dict[str, tuple[str, ...]] = {
+    "knps_trails": ("공원사무소코드", "분류코드", "일련번호"),
+}
+"""vertex 행 dataset별 구간 자연키 header(원천 열 그대로).
+
+탐방로 원천(2017 CSV)의 ``국립공원관리번호``는 4자리 공원사무소(1001~2101) 행에서 유효숫자
+두 자리로 뭉개져 있다(``10015010001`` → ``10000000000``, 2026-12-04 실측: 13개 사무소 1,277구간이
+12개 값으로 겹침). 같은 값의 vertex를 하나로 이으면 공원 전체를 훑는 단일 선이 된다. 그래서
+관리번호 하나가 서로 다른 구간 자연키를 가리키면 그 관리번호를 믿지 않고 자연키로 묶는다.
+"""
+
+SEGMENT_KEY_SOURCE_ID_PREFIX = "seg:"
+"""관리번호가 겹쳐 구간 자연키로 다시 매긴 ``source_id`` 접두사(``seg:<사무소>:<분류>:<일련>``)."""
+
+SOURCE_ID_RULE_RAW_KEY = "__knps_source_id_rule__"
+"""다시 매긴 record의 ``raw``에 남기는 출처 표식(값 ``segment_key``). 원천 열은 그대로 둔다."""
+
+_MAX_RUN_PERMUTATION = 4
+"""한 구간의 vertex가 파일에서 끊겨 온 조각(run) 수가 이 이하일 때만 이음 순서를 고른다."""
+
+_LOGGER = logging.getLogger("knps")
+
+
+def _segment_key(record: KnpsGeoRecord, headers: tuple[str, ...]) -> tuple[str, ...] | None:
+    values = tuple((record.raw.get(header) or "").strip() for header in headers)
+    return values if all(values) else None
+
+
+def _rekey_collided_ids(
+    records: list[KnpsGeoRecord],
+    headers: tuple[str, ...],
+    *,
+    dataset_key: str,
+) -> list[KnpsGeoRecord]:
+    """서로 다른 구간 자연키가 같은 ``source_id``를 쓰면 그 행들을 자연키 id로 다시 매긴다.
+
+    겹치지 않는 관리번호는 그대로 둔다(정상 구간 id 안정). 겹친 관리번호의 행인데 자연키 열이
+    비어 어느 구간인지 알 수 없는 vertex는 이을 수 없으므로 버리고 개수만 경고한다.
+    """
+
+    keys_by_id: dict[str, set[tuple[str, ...]]] = {}
+    for record in records:
+        if _POINT_WKT.match(record.geom_wkt) is None:
+            continue
+        key = _segment_key(record, headers)
+        if key is not None:
+            keys_by_id.setdefault(record.source_id, set()).add(key)
+    collided = {source_id for source_id, keys in keys_by_id.items() if len(keys) > 1}
+    if not collided:
+        return records
+    rekeyed: list[KnpsGeoRecord] = []
+    unattributable = 0
+    for record in records:
+        if record.source_id not in collided or _POINT_WKT.match(record.geom_wkt) is None:
+            rekeyed.append(record)
+            continue
+        key = _segment_key(record, headers)
+        if key is None:
+            unattributable += 1
+            continue
+        rekeyed.append(
+            record.model_copy(
+                update={
+                    "source_id": SEGMENT_KEY_SOURCE_ID_PREFIX + ":".join(key),
+                    "raw": {**record.raw, SOURCE_ID_RULE_RAW_KEY: "segment_key"},
+                }
+            )
+        )
+    _LOGGER.warning(
+        "KNPS dataset %s: %d source ids shared by different segments (%s); regrouped by "
+        "segment key %s, dropped %d unattributable vertex rows",
+        dataset_key,
+        len(collided),
+        ", ".join(sorted(collided)[:5]),
+        list(headers),
+        unattributable,
+    )
+    return rekeyed
+
+
+def _gap(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """두 경위도 점 사이의 근사 거리(도 단위, 경도는 위도 cos로 보정) — 순서 비교용."""
+
+    mean_lat = math.radians((a[1] + b[1]) / 2)
+    return math.hypot((a[0] - b[0]) * math.cos(mean_lat), a[1] - b[1])
+
+
+def _order_runs(runs: list[list[tuple[str, str]]]) -> list[tuple[str, str]]:
+    """파일에서 끊겨 온 한 구간의 vertex 조각들을 끝점 간격이 가장 작게 잇는다.
+
+    대부분은 파일 순서가 이미 이어진다(끝점 간격 0) — 그때는 파일 순서를 그대로 둔다. 순서·방향을
+    바꿔야 더 짧게 이어질 때만 바꾸고, 같은 간격이면 덜 뒤집고 파일 순서에 가까운 쪽을 고른다.
+    조각이 ``_MAX_RUN_PERMUTATION``보다 많으면 파일 순서다(실측 최대 3).
+    """
+
+    if len(runs) == 1:
+        return runs[0]
+    if len(runs) > _MAX_RUN_PERMUTATION:
+        return [point for run in runs for point in run]
+    floats = [[(float(x), float(y)) for x, y in run] for run in runs]
+
+    def cost(order: tuple[int, ...], flips: tuple[bool, ...]) -> float:
+        total = 0.0
+        previous: tuple[float, float] | None = None
+        for index, flip in zip(order, flips, strict=True):
+            run = floats[index]
+            first, last = (run[-1], run[0]) if flip else (run[0], run[-1])
+            if previous is not None:
+                total += _gap(previous, first)
+            previous = last
+        return total
+
+    best: tuple[float, int, tuple[int, ...], tuple[bool, ...]] | None = None
+    for order in itertools.permutations(range(len(runs))):
+        for flips in itertools.product((False, True), repeat=len(runs)):
+            flipped = sum(
+                len(runs[index]) for index, flip in zip(order, flips, strict=True) if flip
+            )
+            candidate = (cost(order, flips), flipped, order, flips)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+    assert best is not None
+    file_order = tuple(range(len(runs)))
+    file_flips = (False,) * len(runs)
+    # 파일 순서가 최선과 같은 간격(부동소수 오차 안)이면 원천 순서를 지킨다.
+    if cost(file_order, file_flips) <= best[0] + 1e-9:
+        return [point for run in runs for point in run]
+    points: list[tuple[str, str]] = []
+    for index, flip in zip(best[2], best[3], strict=True):
+        points.extend(reversed(runs[index]) if flip else runs[index])
+    return points
+
+
 def _assemble_line_records(
     records: list[KnpsGeoRecord],
+    *,
+    dataset_key: str | None = None,
 ) -> tuple[KnpsGeoRecord, ...]:
     """vertex 단위 POINT record들을 ``source_id`` 코스 단위 LINESTRING으로 조립한다.
 
     trails류 CSV(#9)는 한 코스가 수천 vertex 행으로 펼쳐져 내려온다 —
-    같은 ``source_id``의 POINT들을 파일 등장 순서대로 이어 코스당 1개
-    ``LINESTRING`` record로 만든다(속성/raw는 첫 vertex 행, 대표점은 첫
-    vertex). POINT가 아닌 record(이미 line geometry)는 그대로 통과하고,
-    vertex가 2개 미만인 코스는 LINESTRING을 만들 수 없어 건너뛴다.
+    같은 ``source_id``의 POINT들을 이어 코스당 1개 ``LINESTRING`` record로 만든다
+    (속성/raw는 첫 vertex 행, 대표점은 첫 vertex). 한 ``source_id``가 서로 다른 구간
+    자연키(:data:`LINE_SEGMENT_KEY_HEADERS`)를 가리키면 자연키로 다시 매긴다. 한 구간의
+    vertex가 파일에서 여러 조각으로 끊겨 오면 :func:`_order_runs`로 잇는다. POINT가 아닌
+    record(이미 line geometry)는 그대로 통과하고, vertex가 2개 미만인 코스는 LINESTRING을
+    만들 수 없어 건너뛴다.
     """
 
+    headers = LINE_SEGMENT_KEY_HEADERS.get(dataset_key or "")
+    if headers is not None:
+        records = _rekey_collided_ids(records, headers, dataset_key=dataset_key or "")
     order: list[str] = []
-    vertices: dict[str, list[tuple[str, str]]] = {}
+    runs: dict[str, list[list[tuple[str, str]]]] = {}
     first: dict[str, KnpsGeoRecord] = {}
     passthrough: list[KnpsGeoRecord] = []
+    previous: str | None = None
     for record in records:
         match = _POINT_WKT.match(record.geom_wkt)
         if match is None:
             passthrough.append(record)
+            previous = None
             continue
-        if record.source_id not in vertices:
-            order.append(record.source_id)
-            vertices[record.source_id] = []
-            first[record.source_id] = record
-        vertices[record.source_id].append((match.group(1), match.group(2)))
+        source_id = record.source_id
+        if source_id not in runs:
+            order.append(source_id)
+            runs[source_id] = []
+            first[source_id] = record
+        if source_id != previous:
+            runs[source_id].append([])
+        runs[source_id][-1].append((match.group(1), match.group(2)))
+        previous = source_id
 
     assembled: list[KnpsGeoRecord] = []
     for source_id in order:
-        points = vertices[source_id]
+        points = _order_runs(runs[source_id])
         if len(points) < 2:
             continue
         wkt = "LINESTRING (" + ", ".join(f"{x} {y}" for x, y in points) + ")"
@@ -192,7 +341,7 @@ def _normalize_geo_records(
         # (#9 — knps_trails 실측 910,110 vertex 행). 카탈로그가 선언한
         # geometry 계약(LineString)에 맞게 source_id 단위로 조립한다.
         vertices = sum(1 for record in records if _POINT_WKT.match(record.geom_wkt))
-        assembled = _assemble_line_records(records)
+        assembled = _assemble_line_records(records, dataset_key=dataset.key)
         if vertices and len(assembled) == len(records) - vertices:
             # vertex 행은 있는데 코스가 하나도 안 묶였다 — 코스 id 열이 있어도 값이 전부 비면
             # 행마다 hash id가 되어 모든 코스가 vertex 1개짜리다. 0건을 성공으로 넘기지 않는다.
