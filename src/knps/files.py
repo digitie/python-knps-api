@@ -10,6 +10,7 @@ import os
 import re
 import urllib.parse
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
@@ -70,129 +71,126 @@ LINE_SEGMENT_KEY_HEADERS: dict[str, tuple[str, ...]] = {
 탐방로 원천(2017 CSV)의 ``국립공원관리번호``는 4자리 공원사무소(1001~2101) 행에서 유효숫자
 두 자리로 뭉개져 있다(``10015010001`` → ``10000000000``, 2026-12-04 실측: 13개 사무소 1,277구간이
 12개 값으로 겹침). 같은 값의 vertex를 하나로 이으면 공원 전체를 훑는 단일 선이 된다. 그래서
-관리번호 하나가 서로 다른 구간 자연키를 가리키면 그 관리번호를 믿지 않고 자연키로 묶는다.
+이 dataset은 관리번호가 아니라 **언제나** 구간 자연키로 vertex를 묶는다(정상 관리번호 613개도
+자연키와 1:1이라 잃는 정보가 없다). 원천이 뭉개짐을 고치거나, 오타 행 하나가 끼거나, 부분 읽기
+(``max_features``)여도 id가 흔들리지 않는다. 관리번호 원값은 ``raw``에 그대로 남는다.
 """
 
 SEGMENT_KEY_SOURCE_ID_PREFIX = "seg:"
-"""관리번호가 겹쳐 구간 자연키로 다시 매긴 ``source_id`` 접두사(``seg:<사무소>:<분류>:<일련>``)."""
+"""구간 자연키 ``source_id`` 접두사(``seg:<사무소>:<분류>:<일련>``, 정수 부분은 정규화)."""
 
 SOURCE_ID_RULE_RAW_KEY = "__knps_source_id_rule__"
-"""다시 매긴 record의 ``raw``에 남기는 출처 표식(값 ``segment_key``). 원천 열은 그대로 둔다."""
+"""자연키로 묶은 record의 ``raw``에 남기는 출처 표식(값 ``segment_key``). 원천 열은 그대로 둔다."""
+
+BRIDGED_GAP_WARN_METERS = 500.0
+"""한 구간의 끊긴 조각을 이을 때 끝점 간격이 이보다 크면 ``knps`` logger에 경고한다."""
 
 _MAX_RUN_PERMUTATION = 4
-"""한 구간의 vertex가 파일에서 끊겨 온 조각(run) 수가 이 이하일 때만 이음 순서를 고른다."""
+"""조각 수가 이 이하이면 모든 순서·방향을 비교하고, 넘으면 가까운 끝점부터 탐욕적으로 잇는다."""
 
+_METERS_PER_DEGREE = 111_320.0
+_INTEGER_TEXT = re.compile(r"^[+-]?\d+(?:\.0*)?$")
 _LOGGER = logging.getLogger("knps")
 
 
-def _segment_key(record: KnpsGeoRecord, headers: tuple[str, ...]) -> tuple[str, ...] | None:
-    values = tuple((record.raw.get(header) or "").strip() for header in headers)
-    return values if all(values) else None
+def _normalize_key_part(value: str) -> str:
+    """자연키 값 정규화.
 
-
-def _rekey_collided_ids(
-    records: list[KnpsGeoRecord],
-    headers: tuple[str, ...],
-    *,
-    dataset_key: str,
-) -> list[KnpsGeoRecord]:
-    """서로 다른 구간 자연키가 같은 ``source_id``를 쓰면 그 행들을 자연키 id로 다시 매긴다.
-
-    겹치지 않는 관리번호는 그대로 둔다(정상 구간 id 안정). 겹친 관리번호의 행인데 자연키 열이
-    비어 어느 구간인지 알 수 없는 vertex는 이을 수 없으므로 버리고 개수만 경고한다.
+    정수 문자열은 ``int``로 바꾼다(``"0001"``·``"1.0"`` → ``"1"``). 그 밖은 그대로다.
     """
 
-    keys_by_id: dict[str, set[tuple[str, ...]]] = {}
-    for record in records:
-        if _POINT_WKT.match(record.geom_wkt) is None:
-            continue
-        key = _segment_key(record, headers)
-        if key is not None:
-            keys_by_id.setdefault(record.source_id, set()).add(key)
-    collided = {source_id for source_id, keys in keys_by_id.items() if len(keys) > 1}
-    if not collided:
-        return records
-    rekeyed: list[KnpsGeoRecord] = []
-    unattributable = 0
-    for record in records:
-        if record.source_id not in collided or _POINT_WKT.match(record.geom_wkt) is None:
-            rekeyed.append(record)
-            continue
-        key = _segment_key(record, headers)
-        if key is None:
-            unattributable += 1
-            continue
-        rekeyed.append(
-            record.model_copy(
-                update={
-                    "source_id": SEGMENT_KEY_SOURCE_ID_PREFIX + ":".join(key),
-                    "raw": {**record.raw, SOURCE_ID_RULE_RAW_KEY: "segment_key"},
-                }
-            )
-        )
-    _LOGGER.warning(
-        "KNPS dataset %s: %d source ids shared by different segments (%s); regrouped by "
-        "segment key %s, dropped %d unattributable vertex rows",
-        dataset_key,
-        len(collided),
-        ", ".join(sorted(collided)[:5]),
-        list(headers),
-        unattributable,
-    )
-    return rekeyed
+    text = value.strip()
+    if _INTEGER_TEXT.match(text):
+        return str(int(Decimal(text)))
+    return text
+
+
+def _segment_key(raw: Mapping[str, str | None], headers: tuple[str, ...]) -> str | None:
+    parts = tuple(_normalize_key_part(raw.get(header) or "") for header in headers)
+    return SEGMENT_KEY_SOURCE_ID_PREFIX + ":".join(parts) if all(parts) else None
 
 
 def _gap(a: tuple[float, float], b: tuple[float, float]) -> float:
-    """두 경위도 점 사이의 근사 거리(도 단위, 경도는 위도 cos로 보정) — 순서 비교용."""
+    """두 경위도 점 사이의 근사 거리(m, 경도는 위도 cos로 보정) — 순서 비교·경고용."""
 
     mean_lat = math.radians((a[1] + b[1]) / 2)
-    return math.hypot((a[0] - b[0]) * math.cos(mean_lat), a[1] - b[1])
+    return _METERS_PER_DEGREE * math.hypot((a[0] - b[0]) * math.cos(mean_lat), a[1] - b[1])
 
 
-def _order_runs(runs: list[list[tuple[str, str]]]) -> list[tuple[str, str]]:
+Vertex = tuple[str, str]
+
+
+def _chain(
+    runs: list[list[Vertex]], order: tuple[int, ...], flips: tuple[bool, ...]
+) -> list[Vertex]:
+    points: list[Vertex] = []
+    for index, flip in zip(order, flips, strict=True):
+        points.extend(reversed(runs[index]) if flip else runs[index])
+    return points
+
+
+def _order_runs(runs: list[list[Vertex]]) -> tuple[list[Vertex], float]:
     """파일에서 끊겨 온 한 구간의 vertex 조각들을 끝점 간격이 가장 작게 잇는다.
 
-    대부분은 파일 순서가 이미 이어진다(끝점 간격 0) — 그때는 파일 순서를 그대로 둔다. 순서·방향을
-    바꿔야 더 짧게 이어질 때만 바꾸고, 같은 간격이면 덜 뒤집고 파일 순서에 가까운 쪽을 고른다.
-    조각이 ``_MAX_RUN_PERMUTATION``보다 많으면 파일 순서다(실측 최대 3).
+    돌려주는 값은 (이은 vertex, 이음 간격 중 최댓값 m)이다. 대부분은 파일 순서가 이미 이어진다
+    (끝점 간격 0) — 그때는 파일 순서를 그대로 둔다. 순서·방향을 바꿔야 더 짧게 이어질 때만 바꾸고,
+    같은 간격이면 덜 뒤집고 파일 순서에 가까운 쪽을 고른다. 조각이 ``_MAX_RUN_PERMUTATION``보다
+    많으면 첫 조각(파일 방향)에서 시작해 가장 가까운 끝점의 조각을 차례로 붙인다(실측 최대 3조각).
+    조각 **안의** 도약(원천 디지타이징 결함)은 고치지 않는다.
     """
 
     if len(runs) == 1:
-        return runs[0]
-    if len(runs) > _MAX_RUN_PERMUTATION:
-        return [point for run in runs for point in run]
+        return runs[0], 0.0
     floats = [[(float(x), float(y)) for x, y in run] for run in runs]
 
-    def cost(order: tuple[int, ...], flips: tuple[bool, ...]) -> float:
-        total = 0.0
+    def ends(index: int, flip: bool) -> tuple[tuple[float, float], tuple[float, float]]:
+        run = floats[index]
+        return (run[-1], run[0]) if flip else (run[0], run[-1])
+
+    def gaps(order: tuple[int, ...], flips: tuple[bool, ...]) -> list[float]:
+        result: list[float] = []
         previous: tuple[float, float] | None = None
         for index, flip in zip(order, flips, strict=True):
-            run = floats[index]
-            first, last = (run[-1], run[0]) if flip else (run[0], run[-1])
+            first, last = ends(index, flip)
             if previous is not None:
-                total += _gap(previous, first)
+                result.append(_gap(previous, first))
             previous = last
-        return total
+        return result
 
-    best: tuple[float, int, tuple[int, ...], tuple[bool, ...]] | None = None
-    for order in itertools.permutations(range(len(runs))):
-        for flips in itertools.product((False, True), repeat=len(runs)):
-            flipped = sum(
-                len(runs[index]) for index, flip in zip(order, flips, strict=True) if flip
-            )
-            candidate = (cost(order, flips), flipped, order, flips)
-            if best is None or candidate[:2] < best[:2]:
-                best = candidate
-    assert best is not None
     file_order = tuple(range(len(runs)))
     file_flips = (False,) * len(runs)
-    # 파일 순서가 최선과 같은 간격(부동소수 오차 안)이면 원천 순서를 지킨다.
-    if cost(file_order, file_flips) <= best[0] + 1e-9:
-        return [point for run in runs for point in run]
-    points: list[tuple[str, str]] = []
-    for index, flip in zip(best[2], best[3], strict=True):
-        points.extend(reversed(runs[index]) if flip else runs[index])
-    return points
+    if len(runs) > _MAX_RUN_PERMUTATION:
+        order_list = [0]
+        flip_list = [False]
+        remaining = set(range(1, len(runs)))
+        while remaining:
+            tail = ends(order_list[-1], flip_list[-1])[1]
+            index, flip = min(
+                ((i, f) for i in sorted(remaining) for f in (False, True)),
+                key=lambda item: (_gap(tail, ends(item[0], item[1])[0]), item[1]),
+            )
+            order_list.append(index)
+            flip_list.append(flip)
+            remaining.discard(index)
+        best_order, best_flips = tuple(order_list), tuple(flip_list)
+        if sum(gaps(file_order, file_flips)) <= sum(gaps(best_order, best_flips)) + 1e-6:
+            best_order, best_flips = file_order, file_flips
+    else:
+        best: tuple[float, int, tuple[int, ...], tuple[bool, ...]] | None = None
+        for order in itertools.permutations(file_order):
+            for flips in itertools.product((False, True), repeat=len(runs)):
+                flipped = sum(
+                    len(runs[index]) for index, flip in zip(order, flips, strict=True) if flip
+                )
+                candidate = (sum(gaps(order, flips)), flipped, order, flips)
+                if best is None or candidate[:2] < best[:2]:
+                    best = candidate
+        assert best is not None
+        best_order, best_flips = best[2], best[3]
+        # 파일 순서가 최선과 같은 간격(오차 안)이면 원천 순서를 지킨다.
+        if sum(gaps(file_order, file_flips)) <= best[0] + 1e-6:
+            best_order, best_flips = file_order, file_flips
+    return _chain(runs, best_order, best_flips), max(gaps(best_order, best_flips))
 
 
 def _assemble_line_records(
@@ -200,48 +198,80 @@ def _assemble_line_records(
     *,
     dataset_key: str | None = None,
 ) -> tuple[KnpsGeoRecord, ...]:
-    """vertex 단위 POINT record들을 ``source_id`` 코스 단위 LINESTRING으로 조립한다.
+    """vertex 단위 POINT record들을 구간 단위 LINESTRING record로 조립한다.
 
-    trails류 CSV(#9)는 한 코스가 수천 vertex 행으로 펼쳐져 내려온다 —
-    같은 ``source_id``의 POINT들을 이어 코스당 1개 ``LINESTRING`` record로 만든다
-    (속성/raw는 첫 vertex 행, 대표점은 첫 vertex). 한 ``source_id``가 서로 다른 구간
-    자연키(:data:`LINE_SEGMENT_KEY_HEADERS`)를 가리키면 자연키로 다시 매긴다. 한 구간의
-    vertex가 파일에서 여러 조각으로 끊겨 오면 :func:`_order_runs`로 잇는다. POINT가 아닌
-    record(이미 line geometry)는 그대로 통과하고, vertex가 2개 미만인 코스는 LINESTRING을
-    만들 수 없어 건너뛴다.
+    trails류 CSV(#9)는 한 구간이 수천 vertex 행으로 펼쳐져 내려온다. 묶음 키는
+    :data:`LINE_SEGMENT_KEY_HEADERS`가 있는 dataset이면 구간 자연키(``seg:…`` — 자연키 열이 빈
+    vertex는 어느 구간인지 알 수 없어 버리고 개수를 경고), 없으면 ``source_id``다. 속성/raw는 그
+    구간의 첫 vertex 행, 대표점(경위도)은 **조립된 선의 첫 점**이다. 한 구간의 vertex가 파일에서
+    여러 조각으로 끊겨 오면 :func:`_order_runs`로 잇고, 이음 간격이
+    :data:`BRIDGED_GAP_WARN_METERS`를 넘으면 경고한다(MultiLineString으로 남기는 것은 후속 선택지).
+    POINT가 아닌 record(이미 line geometry)는 그대로 통과하고, vertex가 2개 미만이면 건너뛴다.
     """
 
     headers = LINE_SEGMENT_KEY_HEADERS.get(dataset_key or "")
-    if headers is not None:
-        records = _rekey_collided_ids(records, headers, dataset_key=dataset_key or "")
     order: list[str] = []
-    runs: dict[str, list[list[tuple[str, str]]]] = {}
+    runs: dict[str, list[list[Vertex]]] = {}
     first: dict[str, KnpsGeoRecord] = {}
     passthrough: list[KnpsGeoRecord] = []
     previous: str | None = None
+    unkeyed = 0
     for record in records:
         match = _POINT_WKT.match(record.geom_wkt)
         if match is None:
             passthrough.append(record)
             previous = None
             continue
-        source_id = record.source_id
-        if source_id not in runs:
-            order.append(source_id)
-            runs[source_id] = []
-            first[source_id] = record
-        if source_id != previous:
-            runs[source_id].append([])
-        runs[source_id][-1].append((match.group(1), match.group(2)))
-        previous = source_id
+        if headers is not None:
+            group = _segment_key(record.raw, headers)
+            if group is None:
+                unkeyed += 1
+                previous = None
+                continue
+        else:
+            group = record.source_id
+        if group not in runs:
+            order.append(group)
+            runs[group] = []
+            first[group] = record
+        if group != previous:
+            runs[group].append([])
+        runs[group][-1].append((match.group(1), match.group(2)))
+        previous = group
 
     assembled: list[KnpsGeoRecord] = []
-    for source_id in order:
-        points = _order_runs(runs[source_id])
+    bridged: list[tuple[str, float]] = []
+    for group in order:
+        points, max_gap = _order_runs(runs[group])
         if len(points) < 2:
             continue
+        if max_gap > BRIDGED_GAP_WARN_METERS:
+            bridged.append((group, max_gap))
         wkt = "LINESTRING (" + ", ".join(f"{x} {y}" for x, y in points) + ")"
-        assembled.append(first[source_id].model_copy(update={"geom_wkt": wkt}))
+        update: dict[str, object] = {
+            "geom_wkt": wkt,
+            "longitude": float(points[0][0]),
+            "latitude": float(points[0][1]),
+        }
+        if headers is not None:
+            update["source_id"] = group
+            update["raw"] = {**first[group].raw, SOURCE_ID_RULE_RAW_KEY: "segment_key"}
+        assembled.append(first[group].model_copy(update=update))
+    if unkeyed:
+        _LOGGER.warning(
+            "KNPS dataset %s: dropped %d vertex rows without a full segment key %s",
+            dataset_key,
+            unkeyed,
+            list(headers or ()),
+        )
+    if bridged:
+        _LOGGER.warning(
+            "KNPS dataset %s: %d segments bridged a gap over %.0f m between split vertex runs (%s)",
+            dataset_key,
+            len(bridged),
+            BRIDGED_GAP_WARN_METERS,
+            ", ".join(f"{group}={gap:.0f}m" for group, gap in bridged[:5]),
+        )
     return tuple(passthrough + assembled)
 
 
