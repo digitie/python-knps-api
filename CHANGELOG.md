@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### `http_transport=` 주입 (2026-12-12)
+
+- `KnpsClient(http_transport=...)`가 `httpx.AsyncBaseTransport | None = None`을 받는다. 주면 client가 만드는
+  세션의 모든 요청(redirect 후속 포함)이 그 transport로 나간다(호출 로그 래퍼 등) — User-Agent·timeout·redirect
+  정책은 라이브러리 것을 그대로 쓴다. transport는 **빌린 것**이라 `aclose()`가 닫지 않는다(호출자 소유). 연결
+  한도 같은 transport 옵션은 호출자 몫이다. `session=`과 함께 주면 `ValueError`. 생략하면 종전과 같다.
+
 ### 탐방로 구간 id를 자연키로·끊긴 vertex 조각 (2026-12-04)
 
 - 원천 `knps_trails`(2017 CSV)의 `국립공원관리번호`가 4자리 공원사무소(1001~2101) 행에서 유효숫자 두

@@ -9,6 +9,7 @@ import httpx
 
 from ._httpx import send_after_token
 from ._ratelimit import AsyncTokenBucket
+from ._transport import borrow_transport, reject_session_with_transport
 from .exceptions import (
     KnpsAuthError,
     KnpsRateLimitError,
@@ -29,10 +30,18 @@ class AsyncSessionLike(Protocol):
     async def aclose(self) -> None: ...
 
 
-def _new_session(timeout: float) -> AsyncSessionLike:
+def _new_session(
+    timeout: float, *, http_transport: httpx.AsyncBaseTransport | None = None
+) -> AsyncSessionLike:
+    """기본 세션. ``http_transport``를 주면 그 transport로 보내고 닫지 않는다(호출자 소유)."""
+
+    extra: dict[str, Any] = {}
+    if http_transport is not None:
+        extra["transport"] = borrow_transport(http_transport)
     return cast(
         AsyncSessionLike,
         httpx.AsyncClient(
+            **extra,
             timeout=timeout,
             follow_redirects=True,
             headers={
@@ -54,10 +63,12 @@ class KnpsHttp:
         timeout: float = 10.0,
         session: AsyncSessionLike | None = None,
         max_rps: float | None = 5.0,
+        http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        reject_session_with_transport(session, http_transport)
         self.timeout = timeout
         self._rate_limiter = AsyncTokenBucket(max_rps=max_rps) if max_rps is not None else None
-        self.session = session or _new_session(timeout)
+        self.session = session or _new_session(timeout, http_transport=http_transport)
         self._owns_session = session is None
 
     async def aclose(self) -> None:
