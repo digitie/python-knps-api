@@ -63,9 +63,8 @@ async def test_download_to_rustfs_missing_config(tmp_path, mock_s3) -> None:
     # config의 endpoint_url을 None으로 설정
     client.config = client.config.from_env(rustfs_endpoint_url="")
 
-    with patch.object(
-        client.files, "_fetch_dataset_bytes", AsyncMock(return_value=b"data")
-    ):
+    fetch_mock = AsyncMock(return_value=b"data")
+    with patch.object(client.files, "_fetch_dataset_bytes", fetch_mock):
         with pytest.raises(KnpsStorageError) as exc_info:
             await client.files.download_to_rustfs(
                 "knps_lod_table_catalog",
@@ -73,10 +72,8 @@ async def test_download_to_rustfs_missing_config(tmp_path, mock_s3) -> None:
             )
 
         assert "RustFS endpoint URL is not configured" in str(exc_info.value)
-        # 설정이 비어있으면 로컬 파일도 쓰기 전 혹은 그 단계에서 멈추어야 함
-        # (또는 롤백되거나 예외 발생)
-        # 현재 구현 상 로컬 저장은 수행되고 S3 설정 확인 시점에서 예외가 나므로
-        # 로컬 파일은 생성되어 있음
+        fetch_mock.assert_not_awaited()
+        assert not local_file.exists()
 
 
 async def test_download_to_rustfs_overwrite_false(tmp_path, mock_s3) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import urllib.parse
 from dataclasses import dataclass, field
@@ -24,6 +25,12 @@ class KnpsConfig:
     rustfs_access_key: str | None = field(default=None, repr=False)
     rustfs_secret_key: str | None = field(default=None, repr=False)
     rustfs_region: str = "us-east-1"
+
+    def __post_init__(self) -> None:
+        _validate_positive_float(self.timeout, field_name="timeout")
+        _validate_positive_float(self.max_rps, field_name="max_rps")
+        if self.rustfs_endpoint_url:
+            _validate_rustfs_endpoint_url(self.rustfs_endpoint_url)
 
     @classmethod
     def from_env(
@@ -59,16 +66,16 @@ class KnpsConfig:
             rustfs_access_key=(
                 rustfs_access_key
                 or os.environ.get("KNPS_RUSTFS_ACCESS_KEY")
-                or os.environ.get("RUSTFS_ACCESS_KEY")
                 or os.environ.get("KNPS_RUSTFS_ACCESS_KEY_ID")
+                or os.environ.get("RUSTFS_ACCESS_KEY")
                 or os.environ.get("RUSTFS_ACCESS_KEY_ID")
                 or os.environ.get("KRTOUR_MAP_OBJECT_STORE_ACCESS_KEY_ID")
             ),
             rustfs_secret_key=(
                 rustfs_secret_key
                 or os.environ.get("KNPS_RUSTFS_SECRET_KEY")
-                or os.environ.get("RUSTFS_SECRET_KEY")
                 or os.environ.get("KNPS_RUSTFS_SECRET_ACCESS_KEY")
+                or os.environ.get("RUSTFS_SECRET_KEY")
                 or os.environ.get("RUSTFS_SECRET_ACCESS_KEY")
                 or os.environ.get("KRTOUR_MAP_OBJECT_STORE_SECRET_ACCESS_KEY")
             ),
@@ -82,6 +89,19 @@ class KnpsConfig:
         )
 
 
+def _validate_positive_float(value: float, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise KnpsRequestError(
+            f"{field_name} must be a positive number", failure_kind="config"
+        )
+    resolved = float(value)
+    if not math.isfinite(resolved) or resolved <= 0:
+        raise KnpsRequestError(
+            f"{field_name} must be a finite number greater than 0", failure_kind="config"
+        )
+    return resolved
+
+
 def _resolve_positive_float(
     value: float | str | None,
     *,
@@ -90,19 +110,33 @@ def _resolve_positive_float(
 ) -> float:
     if value is None or value == "":
         return default
+    if isinstance(value, bool):
+        raise KnpsRequestError(
+            f"{field_name} must be a positive number", failure_kind="config"
+        )
     try:
         resolved = float(value)
     except (TypeError, ValueError) as exc:
         raise KnpsRequestError(
             f"{field_name} must be a positive number", failure_kind="config"
         ) from exc
-    if resolved <= 0:
-        raise KnpsRequestError(f"{field_name} must be greater than 0", failure_kind="config")
-    return resolved
+    return _validate_positive_float(resolved, field_name=field_name)
 
 
 def _validate_rustfs_endpoint_url(url: str) -> None:
     parsed = urllib.parse.urlparse(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise KnpsStorageError(
+            "rustfs_endpoint_url must not contain embedded credentials",
+            provider="rustfs",
+            failure_kind="config",
+        )
+    if not parsed.hostname:
+        raise KnpsStorageError(
+            "rustfs_endpoint_url must include a valid hostname",
+            provider="rustfs",
+            failure_kind="config",
+        )
     if parsed.scheme == "https":
         return
     if parsed.scheme == "http" and _is_loopback_host(parsed.hostname):

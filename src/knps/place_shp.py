@@ -17,7 +17,14 @@ from pathlib import PurePosixPath
 
 from .artifacts import _decode_zip_member_name
 from .exceptions import KnpsParseError
-from .geometry import _build_transform, _crs_from_prj, _import_pyshp, _stringify
+from .geometry import (
+    _CPG_ENCODINGS,
+    _MAX_CPG_BYTES,
+    _build_transform,
+    _crs_from_prj,
+    _import_pyshp,
+    _stringify,
+)
 from .models import FileDataset, KnpsPlaceRecord
 from .records import (
     _JIBUN_ADDRESS_CODES,
@@ -348,9 +355,16 @@ def _read_layer(
         cpg = sibling(".cpg")
         encoding = "cp949"
         if cpg is not None:
-            label = cpg.decode("utf-8-sig").strip()
-            encoding = {"65001": "utf-8", "949": "cp949", "1252": "cp1252"}.get(label, label)
-            codecs.lookup(encoding)
+            if len(cpg) > _MAX_CPG_BYTES:
+                raise _error(dataset, "shelter .cpg file exceeds maximum length")
+            declared = cpg.decode("utf-8-sig").strip().lower()
+            for prefix in ("ansi", "oem"):
+                if declared.startswith(prefix):
+                    declared = declared[len(prefix) :].strip()
+            resolved_encoding = _CPG_ENCODINGS.get(declared)
+            if resolved_encoding is None:
+                raise _error(dataset, f"unsupported shelter .cpg encoding: {declared!r}")
+            encoding = resolved_encoding
         dbf = _trim_truncated_field_names(dataset, dbf, encoding)
         # SHX는 의도적으로 사용하지 않는다. 검증한 SHP 물리 record를 순차 읽는다.
         with shapefile.Reader(

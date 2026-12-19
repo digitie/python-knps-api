@@ -9,12 +9,22 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import zipfile
+import zlib
 from collections.abc import Callable
 from typing import Any
 
-from .artifacts import _clean_header, _decode_text, _decode_zip_member_name
+from pydantic import ValidationError
+
+from .artifacts import (
+    _MAX_TOTAL_UNCOMPRESSED_BYTES,
+    _clean_header,
+    _decode_text,
+    _decode_zip_member_name,
+    _read_zip_member,
+)
 from .exceptions import KnpsParseError
 from .models import (
     FileDataset,
@@ -44,6 +54,8 @@ _LAT_HEADERS = ("lat", "latitude", "y", "위도", "tm_y", "gis_y", "y좌표")
 _SHP_SUFFIX = ".shp"
 _CSV_SUFFIXES = (".csv", ".txt")
 _MAX_ZIP_MEMBERS = 10_000
+_MAX_WKT_DEPTH = 8
+_CODE_SUFFIX = re.compile(r"\(([A-Za-z][A-Za-z0-9_ ]*)\)\s*$")
 
 
 def extract_geometries(
@@ -98,49 +110,65 @@ def _extract_from_zip(
     target_crs: str | None,
     max_features: int | None,
 ) -> GeoFeatureCollection:
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        infolist = archive.infolist()
-        if len(infolist) > _MAX_ZIP_MEMBERS:
-            raise KnpsParseError(
-                f"ZIP for dataset {dataset.key} has too many members "
-                f"({len(infolist)} > {_MAX_ZIP_MEMBERS})",
-                provider=dataset.provider,
-                endpoint=dataset.key,
-                failure_kind="geometry",
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infolist = archive.infolist()
+            if len(infolist) > _MAX_ZIP_MEMBERS:
+                raise KnpsParseError(
+                    f"ZIP for dataset {dataset.key} has too many members "
+                    f"({len(infolist)} > {_MAX_ZIP_MEMBERS})",
+                    provider=dataset.provider,
+                    endpoint=dataset.key,
+                    failure_kind="geometry",
+                )
+            names = {
+                _decode_zip_member_name(info): info
+                for info in infolist
+                if not info.is_dir()
+            }
+            shp_name = next(
+                (name for name in names if name.lower().endswith(_SHP_SUFFIX)),
+                None,
             )
-        names = {
-            _decode_zip_member_name(info): info
-            for info in infolist
-            if not info.is_dir()
-        }
-        shp_name = next(
-            (name for name in names if name.lower().endswith(_SHP_SUFFIX)),
-            None,
-        )
-        if shp_name is not None:
-            return _extract_from_shapefile(
-                dataset,
-                archive,
-                names,
-                shp_name,
-                source_crs=source_crs,
-                target_crs=target_crs,
-                max_features=max_features,
-            )
+            if shp_name is not None:
+                return _extract_from_shapefile(
+                    dataset,
+                    archive,
+                    names,
+                    shp_name,
+                    source_crs=source_crs,
+                    target_crs=target_crs,
+                    max_features=max_features,
+                )
 
-        csv_name = next(
-            (name for name in names if name.lower().endswith(_CSV_SUFFIXES)),
-            None,
-        )
-        if csv_name is not None:
-            return _extract_from_csv_bytes(
-                dataset,
-                csv_name,
-                archive.read(names[csv_name]),
-                source_crs=source_crs,
-                target_crs=target_crs,
-                max_features=max_features,
+            csv_name = next(
+                (name for name in names if name.lower().endswith(_CSV_SUFFIXES)),
+                None,
             )
+            if csv_name is not None:
+                csv_bytes = _read_zip_member(
+                    archive,
+                    names[csv_name],
+                    csv_name,
+                    remaining_total_bytes=_MAX_TOTAL_UNCOMPRESSED_BYTES,
+                )
+                return _extract_from_csv_bytes(
+                    dataset,
+                    csv_name,
+                    csv_bytes,
+                    source_crs=source_crs,
+                    target_crs=target_crs,
+                    max_features=max_features,
+                )
+    except KnpsParseError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as error:
+        raise KnpsParseError(
+            f"failed to read ZIP archive for dataset {dataset.key}: {error}",
+            provider=dataset.provider,
+            endpoint=dataset.key,
+            failure_kind="geometry",
+        ) from error
 
     raise KnpsParseError(
         f"no shapefile or CSV geometry source found in ZIP for dataset {dataset.key}",
@@ -168,12 +196,24 @@ def _extract_from_shapefile(
     shapefile = _import_pyshp(dataset)
 
     stem = shp_name[: -len(_SHP_SUFFIX)]
+    total_read = 0
+
+    def _read_bounded(member_name: str, info: zipfile.ZipInfo) -> bytes:
+        nonlocal total_read
+        payload = _read_zip_member(
+            archive,
+            info,
+            member_name,
+            remaining_total_bytes=_MAX_TOTAL_UNCOMPRESSED_BYTES - total_read,
+        )
+        total_read += len(payload)
+        return payload
 
     def _sibling(suffix: str) -> io.BytesIO | None:
         for candidate in (stem + suffix, stem + suffix.upper()):
             info = names.get(candidate)
             if info is not None:
-                return io.BytesIO(archive.read(info))
+                return io.BytesIO(_read_bounded(candidate, info))
         return None
 
     prj_bytes = None
@@ -185,7 +225,7 @@ def _extract_from_shapefile(
 
     cpg_io = _sibling(".cpg")
     reader_kwargs: dict[str, object] = {
-        "shp": io.BytesIO(archive.read(names[shp_name])),
+        "shp": io.BytesIO(_read_bounded(shp_name, names[shp_name])),
         "encoding": _dbf_encoding(None if cpg_io is None else cpg_io.getvalue()),
         "encodingErrors": "replace",
     }
@@ -277,7 +317,22 @@ def _extract_from_csv_bytes(
             failure_kind="geometry",
         )
     text, _encoding = decoded
-    rows = list(csv.reader(io.StringIO(text)))
+    if "\x00" in text:
+        raise KnpsParseError(
+            f"binary/NUL bytes found in CSV geometry source for dataset {dataset.key}",
+            provider=dataset.provider,
+            endpoint=dataset.key,
+            failure_kind="geometry",
+        )
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error as error:
+        raise KnpsParseError(
+            f"failed to parse CSV geometry source for dataset {dataset.key}: {error}",
+            provider=dataset.provider,
+            endpoint=dataset.key,
+            failure_kind="geometry",
+        ) from error
     if not rows:
         raise KnpsParseError(
             f"empty CSV geometry source for dataset {dataset.key}",
@@ -388,6 +443,8 @@ def parse_wkt(text: str) -> Geometry | None:
         return None
 
     node = _parse_group(body)
+    if node is None:
+        return None
     if geometry_type == "Point":
         position = _first_position(node)
         if position is None:
@@ -398,25 +455,39 @@ def parse_wkt(text: str) -> Geometry | None:
         if not positions:
             return None
         return Geometry(type=geometry_type, coordinates=positions)
-    return Geometry(type=geometry_type, coordinates=node)  # type: ignore[arg-type]
+    if not node:
+        return None
+    try:
+        return Geometry(type=geometry_type, coordinates=node)  # type: ignore[arg-type]
+    except ValidationError:
+        return None
 
 
-def _parse_group(text: str) -> object:
+def _parse_group(text: str, *, _depth: int = 0) -> object:
     """괄호 구조를 중첩 tuple로 파싱한다. 잎(leaf)은 위치 tuple이다."""
 
+    if _depth > _MAX_WKT_DEPTH:
+        return None
     stripped = text.strip()
     if stripped.startswith("("):
+        if not stripped.endswith(")"):
+            return None
         inner = stripped[1:-1]
         parts = _split_top_level(inner)
+        if parts is None:
+            return None
         if any("(" in part for part in parts):
-            return tuple(_parse_group(part) for part in parts)
+            children = [_parse_group(part, _depth=_depth + 1) for part in parts]
+            if any(child is None for child in children):
+                return None
+            return tuple(children)
         positions = [_parse_position(part) for part in parts]
         return tuple(position for position in positions if position is not None)
     return _parse_position(stripped)
 
 
-def _split_top_level(text: str) -> list[str]:
-    """괄호 깊이 0의 콤마를 기준으로 분리한다."""
+def _split_top_level(text: str) -> list[str] | None:
+    """괄호 깊이 0의 콤마를 기준으로 분리한다. 괄호 짝이 맞지 않으면 None."""
 
     parts: list[str] = []
     depth = 0
@@ -426,9 +497,13 @@ def _split_top_level(text: str) -> list[str]:
             depth += 1
         elif char == ")":
             depth -= 1
+            if depth < 0:
+                return None
         elif char == "," and depth == 0:
             parts.append(text[start:index])
             start = index + 1
+    if depth != 0:
+        return None
     parts.append(text[start:])
     return parts
 
@@ -438,9 +513,13 @@ def _parse_position(token: str) -> tuple[float, ...] | None:
     if len(numbers) < 2:
         return None
     try:
-        return (float(numbers[0]), float(numbers[1]))
+        x = float(numbers[0])
+        y = float(numbers[1])
     except ValueError:
         return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y)
 
 
 def _flatten_positions(node: object) -> list[tuple[float, ...]]:
@@ -610,9 +689,31 @@ def _to_tuples(value: object) -> object:
 
 
 def _first_index(lowered: list[str], candidates: tuple[str, ...]) -> int | None:
+    """후보 목록에서 일치하는 첫 header index를 찾는다.
+
+    완전 일치(``경도``, ``lon`` 등)를 먼저 보고, 없으면 KNPS CSV의
+    ``한글명(CODE)`` 접미사 형식(``경도(LONGITUDE)``, ``위도(LAT)`` 등)에서
+    base header와 괄호 안 영문 코드를 함께 대조한다.
+    """
+
     for candidate in candidates:
         if candidate in lowered:
             return lowered.index(candidate)
+
+    parsed_tokens: list[tuple[str, str]] = []
+    for header in lowered:
+        match = _CODE_SUFFIX.search(header)
+        if match is not None:
+            base = header[: match.start()].strip()
+            code = match.group(1).strip().lower()
+            parsed_tokens.append((base, code))
+        else:
+            parsed_tokens.append((header, ""))
+
+    for candidate in candidates:
+        for index, (base, code) in enumerate(parsed_tokens):
+            if candidate == code or candidate == base:
+                return index
     return None
 
 
@@ -621,9 +722,10 @@ def _maybe_float(value: str) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        parsed = float(text)
     except ValueError:
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _stringify(value: object) -> str | None:
