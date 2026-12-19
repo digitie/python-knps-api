@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 import pytest
 
 from knps import KnpsClient
@@ -7,6 +10,19 @@ from knps.catalog import file_datasets
 # catalog의 ``direct_download=True``와 1:1 매칭되어야 한다.
 KEYLESS_DATASET_KEYS = tuple(
     dataset.key for dataset in file_datasets() if dataset.direct_download
+)
+
+POINT_CSV_DATASET_KEYS = (
+    "knps_visitor_centers",
+    "knps_campgrounds",
+    "knps_restrooms",
+    "knps_cultural_resources",
+    "knps_weather_stations",
+)
+
+ALL_PLACE_DATASET_KEYS = (
+    *POINT_CSV_DATASET_KEYS,
+    "knps_shelters",
 )
 
 
@@ -25,13 +41,17 @@ async def test_live_keyless_download_reads_pydantic_artifact() -> None:
 @pytest.mark.live
 @pytest.mark.parametrize("dataset_key", KEYLESS_DATASET_KEYS)
 async def test_live_every_keyless_url_returns_artifact(dataset_key: str) -> None:
-    """검증된 13개 keyless URL 모두 실제로 bytes를 돌려주고 DTO로 읽힌다."""
+    """검증된 13개 keyless URL 모두 실제로 zip/csv 구조로 읽힌다(binary 오류 페이지 금지)."""
 
     async with KnpsClient(timeout=120) as client:
         artifact = await client.files.download_artifact(dataset_key, preview_rows=1)
 
     assert artifact.size_bytes > 0, f"{dataset_key} returned empty body"
-    assert artifact.kind in {"zip", "csv", "binary"}
+    assert artifact.kind in {"zip", "csv"}, f"{dataset_key} fell back to {artifact.kind!r}"
+    if artifact.kind == "zip":
+        assert artifact.members, f"{dataset_key} ZIP has no members"
+    else:
+        assert artifact.csv_previews and artifact.csv_previews[0].headers
     assert artifact.dataset_key == dataset_key
 
 
@@ -58,15 +78,20 @@ async def test_live_shapefile_geometry_reprojects_to_wgs84() -> None:
 
 
 @pytest.mark.live
-async def test_live_read_place_records_visitor_centers() -> None:
-    """실데이터에서 typed place record가 source_id/name/lon/lat을 채운다."""
+@pytest.mark.parametrize("dataset_key", ALL_PLACE_DATASET_KEYS)
+async def test_live_read_place_records_all_datasets(dataset_key: str) -> None:
+    """6개 place dataset(CSV 5종 + 공식 대피소 SHP) 모두 typed place record로 읽힌다."""
+
+    if dataset_key == "knps_shelters":
+        pytest.importorskip("shapefile")
+        pytest.importorskip("pyproj")
 
     async with KnpsClient(timeout=120) as client:
-        records = await client.files.read_place_records("knps_visitor_centers")
+        records = await client.files.read_place_records(dataset_key)
 
     assert records
     first = records[0]
-    assert first.dataset_key == "knps_visitor_centers"
+    assert first.dataset_key == dataset_key
     assert first.source_id and not first.source_id.startswith("row:")
     assert first.name
     assert first.longitude is not None and 124.0 < first.longitude < 132.0
@@ -74,19 +99,127 @@ async def test_live_read_place_records_visitor_centers() -> None:
 
 
 @pytest.mark.live
-async def test_live_read_geo_records_trails() -> None:
-    """실데이터에서 typed geo record가 WKT와 정규화 필드를 채운다."""
+@pytest.mark.parametrize("dataset_key", POINT_CSV_DATASET_KEYS)
+async def test_live_download_geometries_point_csv_datasets(dataset_key: str) -> None:
+    """5개 point CSV dataset 모두 ``(LONGITUDE)/(LATITUDE)``·``(LON)/(LAT)`` header로 읽힌다."""
 
     async with KnpsClient(timeout=120) as client:
-        records = await client.files.read_geo_records("knps_trails", max_features=50)
+        collection = await client.files.download_geometries(dataset_key, max_features=20)
+
+    assert collection.features
+    first_geom = next(
+        (feature.geometry for feature in collection.features if feature.geometry is not None),
+        None,
+    )
+    assert first_geom is not None
+    assert first_geom.type == "Point"
+    lon, lat = _flatten_positions(first_geom.coordinates)[0]
+    assert 124.0 < lon < 132.0
+    assert 33.0 < lat < 43.0
+
+
+@pytest.mark.live
+async def test_live_read_geo_records_trails() -> None:
+    """실데이터에서 탐방로 vertex 행이 구간 자연키 LINESTRING으로 조립된다."""
+
+    async with KnpsClient(timeout=120) as client:
+        records = await client.files.read_geo_records("knps_trails", max_features=200)
 
     assert records
     first = records[0]
     assert first.dataset_key == "knps_trails"
-    assert first.geom_wkt.startswith(("POINT", "LINESTRING", "MULTILINESTRING"))
+    assert first.source_id.startswith("seg:")
+    assert first.geom_wkt.startswith(("LINESTRING", "MULTILINESTRING"))
     assert first.name
     assert first.longitude is not None and 124.0 < first.longitude < 132.0
     assert first.latitude is not None and 33.0 < first.latitude < 43.0
+
+
+@pytest.mark.live
+async def test_live_read_geo_records_hazard_zones() -> None:
+    """위험지역 CSV(GIS위치 WKT)가 typed geo record로 읽힌다."""
+
+    async with KnpsClient(timeout=120) as client:
+        records = await client.files.read_geo_records("knps_hazard_zones", max_features=50)
+
+    assert records
+    first = records[0]
+    assert first.dataset_key == "knps_hazard_zones"
+    assert first.geom_wkt.startswith(("POINT", "POLYGON", "MULTIPOLYGON"))
+    assert first.name
+
+
+@pytest.mark.live
+async def test_live_read_geo_records_park_boundaries() -> None:
+    """공원경계 SHP가 NPK_CD/NPK_NM과 WGS84 polygon WKT로 읽힌다."""
+
+    pytest.importorskip("shapefile")
+    pytest.importorskip("pyproj")
+    async with KnpsClient(timeout=120) as client:
+        records = await client.files.read_geo_records("knps_park_boundaries")
+
+    assert records
+    first = records[0]
+    assert first.dataset_key == "knps_park_boundaries"
+    assert first.source_id and not first.source_id.startswith("row:")
+    assert first.name
+    assert first.geom_wkt.startswith(("POLYGON", "MULTIPOLYGON"))
+
+
+@pytest.mark.live
+async def test_live_read_geo_records_protected_areas() -> None:
+    """한국보호지역 WDPA SHP가 UTF-8 .cpg와 WDPA_PID/ORIG_NAME으로 읽힌다."""
+
+    pytest.importorskip("shapefile")
+    pytest.importorskip("pyproj")
+    async with KnpsClient(timeout=120) as client:
+        records = await client.files.read_geo_records("knps_protected_areas", max_features=50)
+
+    assert records
+    first = records[0]
+    assert first.dataset_key == "knps_protected_areas"
+    assert first.source_id and not first.source_id.startswith("row:")
+    assert first.name
+    assert first.geom_wkt.startswith(("POLYGON", "MULTIPOLYGON"))
+
+
+@pytest.mark.live
+async def test_live_read_geo_records_linear_facilities() -> None:
+    """선형시설 SHP가 typed geo record로 읽힌다."""
+
+    pytest.importorskip("shapefile")
+    pytest.importorskip("pyproj")
+    async with KnpsClient(timeout=120) as client:
+        records = await client.files.read_geo_records("knps_linear_facilities", max_features=50)
+
+    assert records
+    first = records[0]
+    assert first.dataset_key == "knps_linear_facilities"
+    assert first.geom_wkt.startswith(("LINESTRING", "MULTILINESTRING"))
+
+
+@pytest.mark.live
+async def test_live_download_to_rustfs_opt_in(tmp_path: Path) -> None:
+    """RustFS 환경변수가 설정된 환경에서만 실제 업로드 E2E를 검증한다."""
+
+    required = (
+        "KNPS_RUSTFS_ENDPOINT_URL",
+        "KNPS_RUSTFS_ACCESS_KEY",
+        "KNPS_RUSTFS_SECRET_KEY",
+    )
+    if not all(os.environ.get(name) for name in required):
+        pytest.skip("RustFS live env vars are not configured")
+
+    local_file = tmp_path / "knps_lod_table_catalog.csv"
+    async with KnpsClient(timeout=60) as client:
+        object_key = await client.files.download_to_rustfs(
+            "knps_lod_table_catalog",
+            local_file,
+            object_key="ci-live-e2e/knps_lod_table_catalog.csv",
+        )
+
+    assert object_key == "ci-live-e2e/knps_lod_table_catalog.csv"
+    assert local_file.exists() and local_file.stat().st_size > 0
 
 
 def _flatten_positions(node: object) -> list[tuple[float, ...]]:

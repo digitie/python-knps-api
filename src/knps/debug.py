@@ -15,11 +15,11 @@ import time
 import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 
@@ -98,8 +98,49 @@ def jsonable(obj: Any) -> Any:
     return obj
 
 
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s:]+(?::[^/@\s]*)?)(@)", re.IGNORECASE)
+_AUTH_SCHEME_RE = re.compile(r"(\b(?:Bearer|Basic)\s+)([^\s'\",;]+)", re.IGNORECASE)
+_SENSITIVE_KV_RE = re.compile(
+    r"(\b(?:"
+    + "|".join(re.escape(key) for key in sorted(SENSITIVE_KEYS, key=len, reverse=True))
+    + r")\s*[:=]\s*)(['\"]?)([^'\"\s,&;}\]]+)\2",
+    re.IGNORECASE,
+)
+
+
+def _redact_text(text: str) -> str:
+    redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>\3", text)
+    redacted = _AUTH_SCHEME_RE.sub(r"\1<REDACTED>", redacted)
+    redacted = _SENSITIVE_KV_RE.sub(r"\1\2<REDACTED>\2", redacted)
+    return redacted
+
+
+def _seoul_now() -> datetime:
+    tz: tzinfo
+    try:
+        tz = ZoneInfo("Asia/Seoul")
+    except ZoneInfoNotFoundError:
+        tz = timezone(timedelta(hours=9))
+    return datetime.now(tz)
+
+
+def _validate_fixture_function_name(function_name: str) -> str:
+    cleaned = function_name.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or "\x00" in cleaned
+        or ".." in cleaned
+    ):
+        raise ValueError(f"invalid function_name for fixture path: {function_name!r}")
+    return cleaned
+
+
 def redact_sensitive(obj: Any) -> Any:
-    """dict/list 구조에서 API key/token/자격증명 성격의 값을 마스킹합니다."""
+    """dict/list/str 구조에서 API key/token/자격증명 성격의 값을 마스킹합니다."""
 
     if isinstance(obj, Mapping):
         redacted: dict[str, Any] = {}
@@ -112,6 +153,8 @@ def redact_sensitive(obj: Any) -> Any:
         return redacted
     if isinstance(obj, list | tuple):
         return [redact_sensitive(item) for item in obj]
+    if isinstance(obj, str):
+        return _redact_text(obj)
     return obj
 
 
@@ -147,16 +190,22 @@ def save_fixture(
 ) -> Path:
     """디버그 실행 결과를 pytest replay용 fixture JSON 파일로 저장합니다."""
 
+    safe_function_name = _validate_fixture_function_name(function_name)
     safe_case_name = slugify_case_name(case_name)
-    fixture_dir = Path(base_dir) / function_name
+    base_resolved = Path(base_dir).resolve()
+    fixture_dir = (base_resolved / safe_function_name).resolve()
+    if not fixture_dir.is_relative_to(base_resolved) or fixture_dir == base_resolved:
+        raise ValueError(f"fixture function_name escapes base_dir: {function_name!r}")
+    fixture_path = (fixture_dir / f"{safe_case_name}.json").resolve()
+    if not fixture_path.is_relative_to(fixture_dir):
+        raise ValueError(f"fixture case_name escapes fixture_dir: {case_name!r}")
     fixture_dir.mkdir(parents=True, exist_ok=True)
-    fixture_path = fixture_dir / f"{safe_case_name}.json"
     if fixture_path.exists() and not overwrite:
         raise FileExistsError(f"Fixture already exists: {fixture_path}")
 
     fixture = {
         "name": safe_case_name,
-        "function": function_name,
+        "function": safe_function_name,
         "description": description,
         "input": redact_sensitive(jsonable(input_data)),
         "request": redact_sensitive(jsonable(request_data)),
@@ -165,7 +214,7 @@ def save_fixture(
         "processed": jsonable(processed_result),
         "assertion": dict(assertion or DEFAULT_ASSERTION),
         "meta": {
-            "created_at": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(),
+            "created_at": _seoul_now().isoformat(),
             "library_version": library_version,
             "source": "debug_ui",
         },
@@ -201,7 +250,18 @@ def resolve_operation_kwargs(
     for param in operation.params:
         value = raw_values.get(param.name)
         if param.kind == "bool":
-            kwargs[param.name] = bool(value)
+            if isinstance(value, bool):
+                kwargs[param.name] = value
+            elif isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in {"1", "true", "yes", "on"}:
+                    kwargs[param.name] = True
+                elif lowered in {"0", "false", "no", "off", ""}:
+                    kwargs[param.name] = False
+                else:
+                    raise ValueError(f"invalid boolean value for {param.name}: {value!r}")
+            else:
+                kwargs[param.name] = bool(value)
             continue
         text = str(value if value is not None else "").strip()
         if not text:

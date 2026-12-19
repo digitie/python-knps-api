@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
+import zlib
 from typing import Literal
 
 from .exceptions import KnpsParseError
@@ -12,7 +13,9 @@ from .models import CsvPreview, CsvPreviewRow, FileArtifact, FileDataset, FileMe
 
 CSV_SUFFIXES = (".csv", ".txt")
 TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp949", "euc-kr")
+_MAX_ZIP_MEMBERS = 10_000
 _MAX_MEMBER_BYTES = 256 * 1024 * 1024
+_MAX_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 
 
 def read_file_artifact(
@@ -54,27 +57,53 @@ def _read_zip_artifact(
 ) -> FileArtifact:
     members: list[FileMember] = []
     previews: list[CsvPreview] = []
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        for info in archive.infolist():
-            if info.is_dir():
-                continue
-            decoded_name = _decode_zip_member_name(info)
-            members.append(
-                FileMember(
-                    name=decoded_name,
-                    size_bytes=info.file_size,
-                    compressed_size_bytes=info.compress_size,
+    total_read = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infolist = archive.infolist()
+            if len(infolist) > _MAX_ZIP_MEMBERS:
+                raise KnpsParseError(
+                    f"ZIP for dataset {dataset.key} has too many members "
+                    f"({len(infolist)} > {_MAX_ZIP_MEMBERS})",
+                    provider=dataset.provider,
+                    endpoint=dataset.key,
+                    failure_kind="zip_bomb",
                 )
-            )
-            if decoded_name.lower().endswith(CSV_SUFFIXES):
-                _check_member_size(info, decoded_name)
-                preview = _read_csv_preview(
-                    decoded_name,
-                    archive.read(info),
-                    preview_rows=preview_rows,
+            for info in infolist:
+                if info.is_dir():
+                    continue
+                decoded_name = _decode_zip_member_name(info)
+                members.append(
+                    FileMember(
+                        name=decoded_name,
+                        size_bytes=info.file_size,
+                        compressed_size_bytes=info.compress_size,
+                    )
                 )
-                if preview is not None:
-                    previews.append(preview)
+                if decoded_name.lower().endswith(CSV_SUFFIXES):
+                    member_bytes = _read_zip_member(
+                        archive,
+                        info,
+                        decoded_name,
+                        remaining_total_bytes=_MAX_TOTAL_UNCOMPRESSED_BYTES - total_read,
+                    )
+                    total_read += len(member_bytes)
+                    preview = _read_csv_preview(
+                        decoded_name,
+                        member_bytes,
+                        preview_rows=preview_rows,
+                    )
+                    if preview is not None:
+                        previews.append(preview)
+    except KnpsParseError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as error:
+        raise KnpsParseError(
+            f"failed to read ZIP archive for dataset {dataset.key}: {error}",
+            provider=dataset.provider,
+            endpoint=dataset.key,
+            failure_kind="zip",
+        ) from error
     return FileArtifact(
         dataset_key=dataset.key,
         data_go_id=dataset.data_go_id,
@@ -97,7 +126,7 @@ def _read_csv_preview(
         return None
     text, encoding = decoded
 
-    if not text:
+    if not text or "\x00" in text:
         return None
 
     # csv.reader가 직접 텍스트 스트림을 받게 해서 quoted multi-line cell을 보존한다.
@@ -138,14 +167,28 @@ def read_all_csv_rows(data: bytes) -> tuple[str | None, list[dict[str, str | Non
     """
 
     if zipfile.is_zipfile(io.BytesIO(data)):
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            for info in archive.infolist():
-                if info.is_dir():
-                    continue
-                name = _decode_zip_member_name(info)
-                if name.lower().endswith(CSV_SUFFIXES):
-                    _check_member_size(info, name)
-                    return name, _read_all_csv_rows_bytes(archive.read(info), member_name=name)
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                infolist = archive.infolist()
+                if len(infolist) > _MAX_ZIP_MEMBERS:
+                    raise KnpsParseError(
+                        f"ZIP archive has too many members ({len(infolist)} > {_MAX_ZIP_MEMBERS})",
+                        failure_kind="zip_bomb",
+                    )
+                for info in infolist:
+                    if info.is_dir():
+                        continue
+                    name = _decode_zip_member_name(info)
+                    if name.lower().endswith(CSV_SUFFIXES):
+                        member_bytes = _read_zip_member(archive, info, name)
+                        return name, _read_all_csv_rows_bytes(member_bytes, member_name=name)
+        except KnpsParseError:
+            raise
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as error:
+            raise KnpsParseError(
+                f"failed to read ZIP archive: {error}",
+                failure_kind="zip",
+            ) from error
         raise KnpsParseError("no CSV/TXT member found in ZIP archive", failure_kind="csv")
     return None, _read_all_csv_rows_bytes(data)
 
@@ -188,6 +231,42 @@ def _check_member_size(info: zipfile.ZipInfo, member_name: str) -> None:
             f"exceeding the {_MAX_MEMBER_BYTES}-byte limit",
             failure_kind="zip_bomb",
         )
+
+
+def _read_zip_member(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    member_name: str,
+    *,
+    max_member_bytes: int | None = None,
+    remaining_total_bytes: int | None = None,
+) -> bytes:
+    """ZIP member를 실제 압축 해제 크기 상한을 강제하며 읽는다.
+
+    ZIP central directory의 ``info.file_size``는 조작될 수 있으므로, 헤더 사전 검사에 더해
+    실제 스트림도 ``limit + 1``까지만 읽어 ZIP bomb을 차단한다.
+    """
+
+    member_limit = _MAX_MEMBER_BYTES if max_member_bytes is None else max_member_bytes
+    if info.file_size > member_limit:
+        raise KnpsParseError(
+            f"ZIP member {member_name!r} is {info.file_size} bytes uncompressed, "
+            f"exceeding the {member_limit}-byte limit",
+            failure_kind="zip_bomb",
+        )
+    limit = (
+        min(member_limit, max(remaining_total_bytes, 0))
+        if remaining_total_bytes is not None
+        else member_limit
+    )
+    with archive.open(info) as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise KnpsParseError(
+            f"ZIP member {member_name!r} uncompressed payload exceeds byte limit ({limit} bytes)",
+            failure_kind="zip_bomb",
+        )
+    return data
 
 
 def _parse_csv_rows(text: str, *, member_name: str | None = None) -> list[list[str]]:

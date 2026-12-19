@@ -17,13 +17,14 @@ from pathlib import Path
 
 import httpx
 import pytest
-import shapefile
-from pyproj import CRS
 
 from knps import KnpsClient
 from knps.catalog import file_dataset
 from knps.exceptions import KnpsParseError, KnpsSchemaDriftError
 from knps.records import SchemaDriftMode
+
+shapefile = pytest.importorskip("shapefile")
+CRS = pytest.importorskip("pyproj").CRS
 
 FIXTURES = Path(__file__).parent / "fixtures" / "shelters"
 CURRENT = FIXTURES / "knps_shelters_20230928_FILE_000000003681543.zip"

@@ -5,11 +5,12 @@ import zipfile
 
 import httpx
 import pytest
-import shapefile
-from pyproj import CRS
 
 from knps import KnpsClient
 from knps.exceptions import KnpsParseError
+
+shapefile = pytest.importorskip("shapefile")
+CRS = pytest.importorskip("pyproj").CRS
 
 
 def _zip(entries: dict[str, bytes]) -> bytes:

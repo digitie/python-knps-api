@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import itertools
 import logging
 import math
 import os
 import re
 import urllib.parse
+import zipfile
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +21,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .artifacts import read_all_csv_rows, read_file_artifact
 from .catalog import file_dataset, file_datasets
-from .config import KnpsConfig
+from .config import KnpsConfig, _validate_rustfs_endpoint_url
 from .exceptions import KnpsParseError, KnpsRequestError, KnpsStorageError
 from .geometry import WGS84, extract_geometries
 from .models import (
@@ -559,11 +561,8 @@ class FileDataNamespace:
 
         S3(RustFS) 업로드 성공 후 최종 저장된 object_key를 반환합니다.
         """
-        # 1. 데이터셋 다운로드
+        # 1. 카탈로그·로컬 경로·RustFS 설정 사전 검증 (실패 시 다운로드/디스크 쓰기 회피)
         dataset = file_dataset(key)
-        data = await self._fetch_dataset_bytes(dataset, max_bytes=max_bytes)
-
-        # 2. 로컬 저장
         path = Path(local_path)
         if path.exists() and not overwrite_local:
             raise KnpsStorageError(
@@ -573,6 +572,27 @@ class FileDataNamespace:
                 failure_kind="local_write",
             )
 
+        config = self._client.config
+        if not config.rustfs_endpoint_url:
+            raise KnpsStorageError(
+                "RustFS endpoint URL is not configured.",
+                provider="rustfs",
+                endpoint=key,
+                failure_kind="config",
+            )
+        _validate_rustfs_endpoint_url(config.rustfs_endpoint_url)
+        if not config.rustfs_access_key or not config.rustfs_secret_key:
+            raise KnpsStorageError(
+                "RustFS access key/secret key is not configured.",
+                provider="rustfs",
+                endpoint=key,
+                failure_kind="config",
+            )
+
+        # 2. 데이터셋 다운로드
+        data = await self._fetch_dataset_bytes(dataset, max_bytes=max_bytes)
+
+        # 3. 로컬 저장
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(path.write_bytes, data)
@@ -584,23 +604,7 @@ class FileDataNamespace:
                 failure_kind="local_write",
             ) from exc
 
-        # 3. RustFS(S3) 설정 확인 및 클라이언트 초기화
-        config = self._client.config
-        if not config.rustfs_endpoint_url:
-            raise KnpsStorageError(
-                "RustFS endpoint URL is not configured.",
-                provider="rustfs",
-                endpoint=key,
-                failure_kind="config",
-            )
-        if not config.rustfs_access_key or not config.rustfs_secret_key:
-            raise KnpsStorageError(
-                "RustFS access key/secret key is not configured.",
-                provider="rustfs",
-                endpoint=key,
-                failure_kind="config",
-            )
-
+        # 4. RustFS(S3) 클라이언트 초기화
         try:
             s3_client = await asyncio.to_thread(
                 boto3.client,
@@ -619,12 +623,18 @@ class FileDataNamespace:
             ) from exc
 
         try:
-            # 4. object_key 결정
+            # 5. object_key 결정
             if not object_key:
                 parsed = urllib.parse.urlparse(dataset.download_url or "")
                 filename = os.path.basename(parsed.path)
-                if not filename:
-                    filename = f"{key}.dat"
+                if not filename or filename.lower().endswith(".do"):
+                    if zipfile.is_zipfile(io.BytesIO(data)):
+                        ext = "zip"
+                    elif dataset.formats:
+                        ext = dataset.formats[0].lower()
+                    else:
+                        ext = "dat"
+                    filename = f"{key}.{ext}"
                 object_key = f"datasets/{key}/{filename}"
 
             # 5. RustFS(S3) 업로드

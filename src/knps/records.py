@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -113,12 +114,12 @@ class HeaderIndex:
 
         for code in codes:
             value = self.by_code.get(code.upper())
-            if value is not None and value != "":
+            if value is not None and value.strip() != "":
                 return value
         for name in korean:
             for table in (self.by_full, self.by_base):
                 value = table.get(name)
-                if value is not None and value != "":
+                if value is not None and value.strip() != "":
                     return value
         return None
 
@@ -149,9 +150,10 @@ def _maybe_float(value: str | None) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        parsed = float(text)
     except ValueError:
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _synth_source_id(raw: Mapping[str, str | None]) -> str:

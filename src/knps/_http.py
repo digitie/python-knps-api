@@ -86,6 +86,16 @@ class KnpsHttp:
         endpoint: str | None = None,
     ) -> bytes:
         resolved_endpoint = endpoint or url
+        if max_bytes is not None:
+            if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+                raise KnpsRequestError(
+                    "max_bytes must be a non-negative integer",
+                    provider=provider,
+                    endpoint=resolved_endpoint,
+                    failure_kind="config",
+                )
+            if max_bytes == 0:
+                return b""
         if isinstance(self.session, httpx.AsyncClient):
             return await self._get_bytes_streaming(
                 self.session,
@@ -165,23 +175,29 @@ class KnpsHttp:
                     self._rate_limiter,
                     stream=True,
                 )
+                should_retry = False
+                retry_delay = 0.25 * (attempt + 1)
                 try:
                     if attempt < 2 and _should_retry_status(response.status_code):
-                        await asyncio.sleep(0.25 * (attempt + 1))
-                        continue
-                    if response.status_code >= 400:
-                        await response.aread()
-                    _raise_for_status(
-                        cast(ResponseLike, response), provider=provider, endpoint=endpoint
-                    )
-                    chunks = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        chunks.extend(chunk)
-                        if max_bytes is not None and len(chunks) >= max_bytes:
-                            break
-                    return bytes(chunks[:max_bytes]) if max_bytes is not None else bytes(chunks)
+                        should_retry = True
+                        retry_delay = _retry_delay(response, attempt)
+                    else:
+                        if response.status_code >= 400:
+                            await response.aread()
+                        _raise_for_status(
+                            cast(ResponseLike, response), provider=provider, endpoint=endpoint
+                        )
+                        chunks = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            chunks.extend(chunk)
+                            if max_bytes is not None and len(chunks) >= max_bytes:
+                                break
+                        return bytes(chunks[:max_bytes]) if max_bytes is not None else bytes(chunks)
                 finally:
                     await response.aclose()
+                if should_retry:
+                    await asyncio.sleep(retry_delay)
+                    continue
             except httpx.HTTPError as exc:
                 last_error = exc
                 if attempt == 2:
@@ -201,6 +217,19 @@ def _should_retry_status(status: int) -> bool:
     """일시적 실패로 보고 GET을 재시도해도 되는 status 집합."""
 
     return status >= 500 or status == 429
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    default = 0.25 * (attempt + 1)
+    header = response.headers.get("Retry-After")
+    if header is not None:
+        try:
+            seconds = float(header.strip())
+        except ValueError:
+            return default
+        if seconds >= 0:
+            return min(seconds, 10.0)
+    return default
 
 
 def _raise_for_status(
