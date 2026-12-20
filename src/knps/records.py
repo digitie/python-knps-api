@@ -223,7 +223,7 @@ def _resolve_source_id(
 
 def valid_geosite_point(lon: float | None, lat: float | None) -> bool:
     """원본에 위도 124.7661이 있다. 좌표를 추측해 고치지 않는다."""
-    return lon is not None and lat is not None and -180 <= lon <= 180 and -90 <= lat <= 90
+    return lon is not None and lat is not None and 124 <= lon <= 132 and 33 <= lat <= 43
 
 
 def normalize_place_record(

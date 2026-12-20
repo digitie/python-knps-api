@@ -232,3 +232,19 @@ def _flatten_positions(node: object) -> list[tuple[float, ...]]:
             result.extend(_flatten_positions(child))
         return result
     return []
+
+
+@pytest.mark.live
+async def test_live_geosites_full_coordinate_parity() -> None:
+    async with KnpsClient(timeout=60) as client:
+        places = await client.files.read_place_records("geosites")
+        geo = await client.files.read_geo_records("geosites")
+    assert len({r.source_id for r in places}) == len(places)
+    assert len({r.source_id for r in geo}) == len(geo) > 0
+    for row in places:
+        assert (row.latitude is None) == (row.longitude is None)
+        if not (row.raw["연번"] or "").strip():
+            assert row.source_id.startswith("row:")
+    assert {(r.source_id, r.longitude, r.latitude) for r in geo} == {
+        (r.source_id, r.longitude, r.latitude) for r in places if r.latitude is not None
+    }

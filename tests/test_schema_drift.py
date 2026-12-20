@@ -290,10 +290,22 @@ async def test_geosite_invalid_latitude_and_missing_serial() -> None:
         ["196", "백령·대청", "국가", "분바위와 월띠", "124.7661", "124.7663", "옹진군", "59164"],
         [" ", "화성", "국가", "우음도", "37.2841", "126.7349", "경기", "110163"],
     ]
-    data = _csv(_headers("geosites"), rows)
+    for row in rows:
+        row.append("POINT (127 38)")
+    data = _csv([*_headers("geosites"), "WKT"], rows)
     bad, good = await _place("geosites", data)
     assert bad.source_id == "196" and bad.latitude is bad.longitude is None
     assert bad.raw["위도"] == "124.7661" and good.source_id.startswith("row:")
     geo, = await _geo("geosites", data)
     assert geo.name == good.name == "우음도"
     assert geo.source_id == good.source_id
+    assert (geo.longitude, geo.latitude) == (126.7349, 37.2841)
+
+
+@pytest.mark.parametrize(("lat", "lon"), [("0", "0"), ("37", "120"), ("31", "127")])
+async def test_geosite_suspect_coordinates(lat, lon):
+    data = _csv(_headers("geosites"), [["9", "공원", "국가", "명소", lat, lon, "", ""]])
+    place, = await _place("geosites", data)
+    assert place.latitude is place.longitude is None
+    assert (place.raw["위도"], place.raw["경도"]) == (lat, lon)
+    assert not await _geo("geosites", data)

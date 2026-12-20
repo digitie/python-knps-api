@@ -343,7 +343,7 @@ def _extract_from_csv_bytes(
 
     headers = [_clean_header(value, index) for index, value in enumerate(rows[0])]
     lowered = [header.strip().lower() for header in headers]
-    wkt_index = _first_index(lowered, _WKT_HEADERS)
+    wkt_index = None if dataset.key == "geosites" else _first_index(lowered, _WKT_HEADERS)
     lon_index = _first_index(lowered, _LON_HEADERS)
     lat_index = _first_index(lowered, _LAT_HEADERS)
 
