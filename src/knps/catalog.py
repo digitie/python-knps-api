@@ -202,6 +202,21 @@ def dataset_operations(dataset: FileDataset) -> tuple[DatasetOperation, ...]:
 
 FILE_DATASETS: tuple[FileDataset, ...] = (
     FileDataset(
+        key="geosites",
+        title="국립공원공단_국가지질공원 지질명소_20240923",
+        data_go_id="15137890",
+        categories=("park", "spatial"),
+        formats=("CSV",),
+        detail_url=f"{DATA_GO_BASE}/15137890/fileData.do",
+        description="국가지질공원별 지질명소와 대표주소, 위도·경도, 면적.",
+        direct_download=True,
+        download_url=_download_url("FILE_000000003030494"),
+        geometry_type="Point",
+        feature_kind="place",
+        update_cycle="irregular",
+        verification_status="verified",
+    ),
+    FileDataset(
         key="knps_park_boundaries",
         title="국립공원공단_국립공원 공원경계_20231231",
         data_go_id="15017313",
