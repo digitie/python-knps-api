@@ -3,6 +3,9 @@
 이 문서는 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을 따른다.
 
 ## [Unreleased]
+### 국가지질공원 지질명소 (2026-12-20)
+
+- [geosites CSV 조회](docs/map-1691.md)와 잘못된 위도 처리를 추가했다.
 
 ### `http_transport=` 주입 (2026-12-12)
 

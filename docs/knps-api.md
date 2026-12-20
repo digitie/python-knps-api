@@ -15,7 +15,7 @@
 | 영역 | 상태 | 비고 |
 |------|------|------|
 | catalog model | implemented | `FileDataset`, `CatalogEntry` |
-| file dataset catalog | implemented | 13개 직접 다운로드 URL 검증, `knps_basic_statistics`는 URL 미확인 |
+| file dataset catalog | implemented | 14개 직접 다운로드 URL 검증, `knps_basic_statistics`는 URL 미확인 |
 | file artifact DTO | implemented | `FileArtifact`, `FileMember`, `CsvPreview` |
 | SHP/CSV geometry parser | implemented | `geo` extra의 `pyshp`/`pyproj`로 `GeoFeatureCollection` 추출, `.prj`/명시 `source_crs`로 WGS84 재투영 |
 | typed feature model | planned | 원본 provider model만 제공, feature 변환은 krtour-map ETL |
