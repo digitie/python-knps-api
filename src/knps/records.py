@@ -213,10 +213,17 @@ def _resolve_source_id(
     korean: tuple[str, ...] = _SOURCE_ID_KOREAN
     if dataset_key == _PARK_BOUNDARY_DATASET_KEY:
         korean = korean + _PARK_BOUNDARY_ID_HEADERS
+    if dataset_key == "geosites":
+        korean = ("연번",)
     resolved = index.lookup(_SOURCE_ID_CODES, korean)
     if resolved is not None and resolved.strip():
         return resolved.strip()
     return _synth_source_id(raw)
+
+
+def valid_geosite_point(lon: float | None, lat: float | None) -> bool:
+    """원본에 위도 124.7661이 있다. 좌표를 추측해 고치지 않는다."""
+    return lon is not None and lat is not None and -180 <= lon <= 180 and -90 <= lat <= 90
 
 
 def normalize_place_record(
@@ -235,13 +242,20 @@ def normalize_place_record(
     """
 
     index = HeaderIndex(raw, bare_codes=bare_codes)
+    longitude = _maybe_float(index.lookup(_LONGITUDE_CODES, _LONGITUDE_KOREAN))
+    latitude = _maybe_float(index.lookup(_LATITUDE_CODES, _LATITUDE_KOREAN))
+    name = index.lookup(_NAME_CODES, _NAME_KOREAN)
+    if dataset_key == "geosites":
+        name = index.lookup((), ("지질명소명",))
+        if not valid_geosite_point(longitude, latitude):
+            longitude = latitude = None
     return KnpsPlaceRecord(
         dataset_key=dataset_key,
-        source_id=_resolve_source_id(index, raw),
-        name=_strip_status_marker(index.lookup(_NAME_CODES, _NAME_KOREAN)),
+        source_id=_resolve_source_id(index, raw, dataset_key=dataset_key),
+        name=_strip_status_marker(name),
         name_en=index.lookup(_NAME_EN_CODES, _NAME_EN_KOREAN),
-        longitude=_maybe_float(index.lookup(_LONGITUDE_CODES, _LONGITUDE_KOREAN)),
-        latitude=_maybe_float(index.lookup(_LATITUDE_CODES, _LATITUDE_KOREAN)),
+        longitude=longitude,
+        latitude=latitude,
         road_address=index.lookup(_ROAD_ADDRESS_CODES, _ROAD_ADDRESS_KOREAN),
         jibun_address=index.lookup(_JIBUN_ADDRESS_CODES, _JIBUN_ADDRESS_KOREAN),
         tel=index.lookup(_TEL_CODES, _TEL_KOREAN),
@@ -272,6 +286,9 @@ def normalize_geo_record(
     if _is_wdpa(dataset_key, index):
         name = index.lookup((), _WDPA_NAME_HEADERS)
         name_en = index.lookup((), _WDPA_NAME_EN_HEADERS)
+    elif dataset_key == "geosites":
+        name = index.lookup((), ("지질명소명",))
+        name_en = None
     elif dataset_key == _PARK_BOUNDARY_DATASET_KEY:
         name = index.lookup(_NAME_CODES, _NAME_KOREAN + _PARK_BOUNDARY_NAME_HEADERS)
         name_en = index.lookup(_NAME_EN_CODES, _NAME_EN_KOREAN)
@@ -368,6 +385,11 @@ _STANDARD_POINT = ("source_id", "name", "name_en", "longitude", "latitude")
 _STANDARD_ADDRESS = ("road_address", "jibun_address", "elevation")
 
 PLACE_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
+    "geosites": {
+        "source_id": live((), ("연번",)),
+        "name": live((), ("지질명소명",)),
+        **_pick("longitude", "latitude"),
+    },
     "knps_visitor_centers": _pick(*_STANDARD_POINT, *_STANDARD_ADDRESS, "tel"),
     "knps_campgrounds": _pick(*_STANDARD_POINT, *_STANDARD_ADDRESS, "tel"),
     # 화장실·문화자원 원천에는 전화번호 열이 처음부터 없다(2014 표준 point 중 이 둘만).
@@ -384,6 +406,7 @@ PLACE_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
 # geo 경로의 경위도는 geometry 대표점이다 — 경도/위도 열이 사라지면 geometry 추출이 이미
 # 실패하므로 여기서는 이름·id만 본다. geo 경로는 bare 영문 코드를 켜지 않는다(HeaderIndex 기본).
 GEO_RECORD_SCHEMAS: dict[str, dict[str, SourceField]] = {
+    "geosites": PLACE_RECORD_SCHEMAS["geosites"],
     # 탐방로는 국립공원관리번호로 vertex 행을 코스로 묶는다 — 이 열이 사라지면 모든 코스가
     # vertex 1개짜리가 되어 **0건**을 성공으로 돌려준다.
     # 구간 자연키 세 열(공원사무소·분류·일련번호)은 관리번호가 뭉개진 행을 구간별로 다시 묶는
