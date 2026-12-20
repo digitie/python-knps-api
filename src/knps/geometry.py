@@ -33,7 +33,7 @@ from .models import (
     Geometry,
     GeometryType,
 )
-from .records import header_looks_like_data
+from .records import header_looks_like_data, valid_geosite_point
 
 WGS84 = "EPSG:4326"
 
@@ -343,7 +343,7 @@ def _extract_from_csv_bytes(
 
     headers = [_clean_header(value, index) for index, value in enumerate(rows[0])]
     lowered = [header.strip().lower() for header in headers]
-    wkt_index = _first_index(lowered, _WKT_HEADERS)
+    wkt_index = None if dataset.key == "geosites" else _first_index(lowered, _WKT_HEADERS)
     lon_index = _first_index(lowered, _LON_HEADERS)
     lat_index = _first_index(lowered, _LAT_HEADERS)
 
@@ -369,7 +369,9 @@ def _extract_from_csv_bytes(
     for raw_row in rows[1:]:
         if max_features is not None and len(features) >= max_features:
             break
-        geometry = _csv_row_geometry(raw_row, wkt_index, lon_index, lat_index)
+        geometry = _csv_row_geometry(
+            raw_row, wkt_index, lon_index, lat_index, geosite=dataset.key == "geosites"
+        )
         if geometry is not None:
             if transform is not None:
                 geometry = _reproject_geometry(geometry, transform)
@@ -397,6 +399,8 @@ def _csv_row_geometry(
     wkt_index: int | None,
     lon_index: int | None,
     lat_index: int | None,
+    *,
+    geosite: bool = False,
 ) -> Geometry | None:
     if wkt_index is not None and wkt_index < len(row):
         value = row[wkt_index].strip()
@@ -408,6 +412,8 @@ def _csv_row_geometry(
         if lon_index < len(row) and lat_index < len(row):
             lon = _maybe_float(row[lon_index])
             lat = _maybe_float(row[lat_index])
+            if geosite and not valid_geosite_point(lon, lat):
+                return None
             if lon is not None and lat is not None:
                 return Geometry(type="Point", coordinates=(lon, lat))
     return None

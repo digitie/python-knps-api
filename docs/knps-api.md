@@ -15,7 +15,7 @@
 | 영역 | 상태 | 비고 |
 |------|------|------|
 | catalog model | implemented | `FileDataset`, `CatalogEntry` |
-| file dataset catalog | implemented | 13개 직접 다운로드 URL 검증, `knps_basic_statistics`는 URL 미확인 |
+| file dataset catalog | implemented | 14개 직접 다운로드 URL 검증, `knps_basic_statistics`는 URL 미확인 |
 | file artifact DTO | implemented | `FileArtifact`, `FileMember`, `CsvPreview` |
 | SHP/CSV geometry parser | implemented | `geo` extra의 `pyshp`/`pyproj`로 `GeoFeatureCollection` 추출, `.prj`/명시 `source_crs`로 WGS84 재투영 |
 | typed feature model | planned | 원본 provider model만 제공, feature 변환은 krtour-map ETL |
@@ -35,6 +35,7 @@ KNPS는 현재 이 라이브러리에서 OpenAPI catalog를 제공하지 않는�
 | `knps_visitor_centers` | 국립공원공단_국립공원 탐방안내소 공간데이터_20141219 | `15003445` | CSV | Point | place |
 | `knps_hazard_zones` | 국립공원공단_국립공원 위험지역 공간데이터_20180816 | `15003441` | CSV | Polygon | area |
 | `knps_weather_stations` | 국립공원공단_통합방재시스템_기상관측장비_20210928 | `15090557` | CSV | Point | weather |
+| `geosites` | 국립공원공단_국가지질공원 지질명소_20240923 | `15137890` | CSV | Point | place |
 | `knps_restrooms` | 국립공원공단_국립공원 화장실 공간데이터_20141219 | `15003468` | CSV | Point | place |
 | `knps_cultural_resources` | 국립공원공단_국립공원 문화자원 공간데이터_20141219 | `15003443` | CSV | Point | place |
 | `knps_campgrounds` | 국립공원공단_국립공원 야영장 공간데이터_20141219 | `15003469` | CSV | Point | place |

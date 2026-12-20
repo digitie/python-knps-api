@@ -6,13 +6,14 @@ import pytest
 from knps import KnpsClient
 from knps.catalog import file_datasets
 
-# 2026-05-25 live check에서 직접 다운로드 URL이 검증된 13개 dataset.
+# 2026-05-25 live check에서 직접 다운로드 URL이 검증된 14개 dataset.
 # catalog의 ``direct_download=True``와 1:1 매칭되어야 한다.
 KEYLESS_DATASET_KEYS = tuple(
     dataset.key for dataset in file_datasets() if dataset.direct_download
 )
 
 POINT_CSV_DATASET_KEYS = (
+    "geosites",
     "knps_visitor_centers",
     "knps_campgrounds",
     "knps_restrooms",
@@ -41,7 +42,7 @@ async def test_live_keyless_download_reads_pydantic_artifact() -> None:
 @pytest.mark.live
 @pytest.mark.parametrize("dataset_key", KEYLESS_DATASET_KEYS)
 async def test_live_every_keyless_url_returns_artifact(dataset_key: str) -> None:
-    """검증된 13개 keyless URL 모두 실제로 zip/csv 구조로 읽힌다(binary 오류 페이지 금지)."""
+    """검증된 14개 keyless URL 모두 실제로 zip/csv 구조로 읽힌다(binary 오류 페이지 금지)."""
 
     async with KnpsClient(timeout=120) as client:
         artifact = await client.files.download_artifact(dataset_key, preview_rows=1)
@@ -80,7 +81,7 @@ async def test_live_shapefile_geometry_reprojects_to_wgs84() -> None:
 @pytest.mark.live
 @pytest.mark.parametrize("dataset_key", ALL_PLACE_DATASET_KEYS)
 async def test_live_read_place_records_all_datasets(dataset_key: str) -> None:
-    """6개 place dataset(CSV 5종 + 공식 대피소 SHP) 모두 typed place record로 읽힌다."""
+    """7개 place dataset(CSV 6종 + 공식 대피소 SHP) 모두 typed place record로 읽힌다."""
 
     if dataset_key == "knps_shelters":
         pytest.importorskip("shapefile")
@@ -101,7 +102,7 @@ async def test_live_read_place_records_all_datasets(dataset_key: str) -> None:
 @pytest.mark.live
 @pytest.mark.parametrize("dataset_key", POINT_CSV_DATASET_KEYS)
 async def test_live_download_geometries_point_csv_datasets(dataset_key: str) -> None:
-    """5개 point CSV dataset 모두 ``(LONGITUDE)/(LATITUDE)``·``(LON)/(LAT)`` header로 읽힌다."""
+    """6개 point CSV dataset 모두 경위도 열을 읽는다."""
 
     async with KnpsClient(timeout=120) as client:
         collection = await client.files.download_geometries(dataset_key, max_features=20)
@@ -231,3 +232,19 @@ def _flatten_positions(node: object) -> list[tuple[float, ...]]:
             result.extend(_flatten_positions(child))
         return result
     return []
+
+
+@pytest.mark.live
+async def test_live_geosites_full_coordinate_parity() -> None:
+    async with KnpsClient(timeout=60) as client:
+        places = await client.files.read_place_records("geosites")
+        geo = await client.files.read_geo_records("geosites")
+    assert len({r.source_id for r in places}) == len(places)
+    assert len({r.source_id for r in geo}) == len(geo) > 0
+    for row in places:
+        assert (row.latitude is None) == (row.longitude is None)
+        if not (row.raw["연번"] or "").strip():
+            assert row.source_id.startswith("row:")
+    assert {(r.source_id, r.longitude, r.latitude) for r in geo} == {
+        (r.source_id, r.longitude, r.latitude) for r in places if r.latitude is not None
+    }

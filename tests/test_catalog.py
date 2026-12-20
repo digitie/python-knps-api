@@ -35,7 +35,7 @@ def test_catalog_entries_include_only_file_datasets() -> None:
 
 def test_keyless_direct_download_urls_are_recorded() -> None:
     direct = {dataset.key: dataset for dataset in file_datasets() if dataset.direct_download}
-    assert len(direct) == 13
+    assert len(direct) == 14
     assert "knps_basic_statistics" not in direct
     assert all(dataset.download_url for dataset in direct.values())
     assert all("atchFileId=" in dataset.download_url for dataset in direct.values())
@@ -90,6 +90,7 @@ def test_download_to_rustfs_local_path_default_is_dataset_scoped() -> None:
 
 def test_verified_data_go_ids_match_catalog() -> None:
     expected = {
+        "geosites": "15137890",
         "knps_park_boundaries": "15017313",
         "knps_trails": "15003467",
         "knps_visitor_centers": "15003445",

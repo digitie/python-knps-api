@@ -29,8 +29,13 @@ from knps.records import (
 LIVE_HEADERS: dict[str, dict[str, object]] = json.loads(
     (Path(__file__).parent / "data" / "knps_live_headers_2026-12-02.json").read_text("utf-8")
 )
+LIVE_HEADERS["geosites"] = {
+    "path": "place_csv",
+    "headers": ["연번", "지질공원명", "구분", "지질명소명",
+                "위도", "경도", "대표주소", "총 면적(m2)"],
+}
 PLACE_CSV = sorted(k for k, v in LIVE_HEADERS.items() if v["path"] == "place_csv")
-GEO = sorted(k for k, v in LIVE_HEADERS.items() if v["path"] == "geo")
+GEO = sorted(k for k, v in LIVE_HEADERS.items() if v["path"] == "geo" or k == "geosites")
 
 
 def _headers(key: str) -> list[str]:
@@ -278,3 +283,29 @@ async def test_trails_with_blank_course_ids_fail_instead_of_zero_courses() -> No
         await _geo("knps_trails", _csv(headers, rows))
     assert caught.value.failure_kind == "empty"
     assert "3 vertex rows" in str(caught.value)
+
+
+async def test_geosite_invalid_latitude_and_missing_serial() -> None:
+    rows = [
+        ["196", "백령·대청", "국가", "분바위와 월띠", "124.7661", "124.7663", "옹진군", "59164"],
+        [" ", "화성", "국가", "우음도", "37.2841", "126.7349", "경기", "110163"],
+    ]
+    for row in rows:
+        row.append("POINT (127 38)")
+    data = _csv([*_headers("geosites"), "WKT"], rows)
+    bad, good = await _place("geosites", data)
+    assert bad.source_id == "196" and bad.latitude is bad.longitude is None
+    assert bad.raw["위도"] == "124.7661" and good.source_id.startswith("row:")
+    geo, = await _geo("geosites", data)
+    assert geo.name == good.name == "우음도"
+    assert geo.source_id == good.source_id
+    assert (geo.longitude, geo.latitude) == (126.7349, 37.2841)
+
+
+@pytest.mark.parametrize(("lat", "lon"), [("0", "0"), ("37", "120"), ("31", "127")])
+async def test_geosite_suspect_coordinates(lat, lon):
+    data = _csv(_headers("geosites"), [["9", "공원", "국가", "명소", lat, lon, "", ""]])
+    place, = await _place("geosites", data)
+    assert place.latitude is place.longitude is None
+    assert (place.raw["위도"], place.raw["경도"]) == (lat, lon)
+    assert not await _geo("geosites", data)
