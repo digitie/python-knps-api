@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypeAlias
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-Category: TypeAlias = Literal[
+Category = Literal[
     "park",
     "trail",
     "facility",
@@ -16,11 +16,11 @@ Category: TypeAlias = Literal[
     "statistics",
     "spatial",
 ]
-Provider: TypeAlias = Literal["data.go.kr", "knps.or.kr"]
-CatalogKind: TypeAlias = Literal["file_dataset"]
-VerificationStatus: TypeAlias = Literal["verified", "needs_verification", "planned"]
-FileArtifactKind: TypeAlias = Literal["zip", "csv", "binary"]
-GeometryType: TypeAlias = Literal[
+Provider = Literal["data.go.kr", "knps.or.kr"]
+CatalogKind = Literal["file_dataset"]
+VerificationStatus = Literal["verified", "needs_verification", "planned"]
+FileArtifactKind = Literal["zip", "csv", "binary"]
+GeometryType = Literal[
     "Point",
     "MultiPoint",
     "LineString",
@@ -34,11 +34,11 @@ GeometryType: TypeAlias = Literal[
 #   MultiPoint / LineString     -> Position 의 tuple
 #   MultiLineString / Polygon   -> Position tuple 의 tuple
 #   MultiPolygon                -> Position tuple tuple 의 tuple
-Position: TypeAlias = tuple[float, ...]
-LineCoordinates: TypeAlias = tuple[Position, ...]
-PolygonCoordinates: TypeAlias = tuple[LineCoordinates, ...]
-MultiPolygonCoordinates: TypeAlias = tuple[PolygonCoordinates, ...]
-GeometryCoordinates: TypeAlias = (
+Position = tuple[float, ...]
+LineCoordinates = tuple[Position, ...]
+PolygonCoordinates = tuple[LineCoordinates, ...]
+MultiPolygonCoordinates = tuple[PolygonCoordinates, ...]
+GeometryCoordinates = (
     Position | LineCoordinates | PolygonCoordinates | MultiPolygonCoordinates
 )
 
