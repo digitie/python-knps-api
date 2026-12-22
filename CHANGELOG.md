@@ -3,6 +3,7 @@
 이 문서는 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을 따른다.
 
 ## [Unreleased]
+- Python 기준을 3.12로 올렸다(`requires-python >=3.12`). 쓰는 앱이 모두 3.12다. CI도 3.12 하나로 돌린다. 공개 API와 해석 결과는 그대로다.
 - 지질명소의 WKT 우회와 범위 밖 좌표를 차단한다.
 ### 국가지질공원 지질명소 (2026-12-20)
 
