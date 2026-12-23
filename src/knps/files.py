@@ -11,7 +11,7 @@ import os
 import re
 import urllib.parse
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
@@ -23,7 +23,7 @@ from .artifacts import read_all_csv_rows, read_file_artifact
 from .catalog import file_dataset, file_datasets
 from .config import KnpsConfig, _validate_rustfs_endpoint_url
 from .exceptions import KnpsParseError, KnpsRequestError, KnpsStorageError
-from .geometry import WGS84, extract_geometries
+from .geometry import WGS84, FeatureSource, extract_geometries, open_features
 from .models import (
     FileArtifact,
     FileDataset,
@@ -196,7 +196,7 @@ def _order_runs(runs: list[list[Vertex]]) -> tuple[list[Vertex], float]:
 
 
 def _assemble_line_records(
-    records: list[KnpsGeoRecord],
+    records: Iterable[KnpsGeoRecord],
     *,
     dataset_key: str | None = None,
 ) -> tuple[KnpsGeoRecord, ...]:
@@ -334,12 +334,14 @@ def _read_place_records(
 
 def _normalize_geo_records(
     dataset: FileDataset,
-    collection: GeoFeatureCollection,
+    source: FeatureSource,
     *,
     schema_drift: SchemaDriftMode = "raise",
     max_features: int | None = None,
 ) -> tuple[KnpsGeoRecord, ...]:
     """geometry feature를 typed geo record로 정규화하고 필요시 조립한다 (동기, CPU-bound).
+
+    vertex 행은 한 행씩 읽어 바로 구간에 붙인다. 행마다 만든 객체를 모아 두지 않는다.
 
     `asyncio.to_thread`로만 호출한다 — feature 수가 많으면(trails류 CSV는
     코스당 수천 vertex 행, #9 실측 910,110행) WKT 변환 + Pydantic 정규화 +
@@ -348,33 +350,39 @@ def _normalize_geo_records(
     """
 
     if max_features != 0:
-        _require_rows(dataset, len(collection.features), GEO_RECORD_SCHEMAS)
+        _require_rows(dataset, source.rows, GEO_RECORD_SCHEMAS)
     check_schema_drift(
         dataset.key,
-        (feature.as_dict for feature in collection.features),
+        source.header_sets,
         GEO_RECORD_SCHEMAS.get(dataset.key, {}),
         mode=schema_drift,
         provider=dataset.provider,
     )
-    records: list[KnpsGeoRecord] = []
-    for feature in collection.features:
-        if feature.geometry is None:
-            continue
-        records.append(
-            normalize_geo_record(
-                collection.dataset_key,
-                geometry_to_wkt(feature.geometry),
-                feature.as_dict,
-                centroid=representative_point(feature.geometry),
-            )
+    records = (
+        normalize_geo_record(
+            dataset.key,
+            geometry_to_wkt(feature.geometry),
+            feature.as_dict,
+            centroid=representative_point(feature.geometry),
         )
+        for feature in source.features
+        if feature.geometry is not None
+    )
     if dataset.geometry_type in _LINE_GEOMETRY_TYPES:
         # trails류 CSV는 코스별 vertex 단위 행이라 행=POINT record가 된다
         # (#9 — knps_trails 실측 910,110 vertex 행). 카탈로그가 선언한
         # geometry 계약(LineString)에 맞게 source_id 단위로 조립한다.
-        vertices = sum(1 for record in records if _POINT_WKT.match(record.geom_wkt))
-        assembled = _assemble_line_records(records, dataset_key=dataset.key)
-        if vertices and len(assembled) == len(records) - vertices:
+        vertices = total = 0
+
+        def counted() -> Iterator[KnpsGeoRecord]:
+            nonlocal vertices, total
+            for record in records:
+                total += 1
+                vertices += _POINT_WKT.match(record.geom_wkt) is not None
+                yield record
+
+        assembled = _assemble_line_records(counted(), dataset_key=dataset.key)
+        if vertices and len(assembled) == total - vertices:
             # vertex 행은 있는데 코스가 하나도 안 묶였다 — 코스 id 열이 있어도 값이 전부 비면
             # 행마다 hash id가 되어 모든 코스가 vertex 1개짜리다. 0건을 성공으로 넘기지 않는다.
             raise KnpsParseError(
@@ -706,24 +714,28 @@ class FileDataNamespace:
     ) -> tuple[KnpsGeoRecord, ...]:
         """공간 dataset을 다운로드해 typed :class:`KnpsGeoRecord`로 정규화한다.
 
-        :meth:`download_geometries`로 geometry feature를 추출한 뒤 각 feature의
+        :meth:`download_geometries`와 같은 geometry feature를 차례로 읽으면서 각 feature의
         geometry를 WKT로 변환하고 속성을 정규화한다. geometry가 없는 feature는
         ``geom_wkt``를 만들 수 없으므로 건너뛴다. SHP polygon dataset은 ``geo``
         extra(``pyshp``/``pyproj``)가 없으면 :class:`KnpsParseError`가 난다.
         """
 
-        collection = await self.download_geometries(
-            key,
-            source_crs=source_crs,
-            target_crs=target_crs,
-            max_features=max_features,
-            max_bytes=max_bytes,
-        )
         dataset = file_dataset(key)
-        return await asyncio.to_thread(
-            _normalize_geo_records,
-            dataset,
-            collection,
-            schema_drift=self._client.schema_drift,
-            max_features=max_features,
-        )
+        data = await self._fetch_dataset_bytes(dataset, max_bytes=max_bytes)
+
+        def read() -> tuple[KnpsGeoRecord, ...]:
+            source = open_features(
+                dataset,
+                data,
+                source_crs=source_crs,
+                target_crs=target_crs,
+                max_features=max_features,
+            )
+            return _normalize_geo_records(
+                dataset,
+                source,
+                schema_drift=self._client.schema_drift,
+                max_features=max_features,
+            )
+
+        return await asyncio.to_thread(read)

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import csv
 import io
+import itertools
 import math
 import re
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
@@ -58,6 +60,63 @@ _MAX_WKT_DEPTH = 8
 _CODE_SUFFIX = re.compile(r"\(([A-Za-z][A-Za-z0-9_ ]*)\)\s*$")
 
 
+@dataclass(frozen=True, slots=True)
+class CsvFeatures:
+    """CSV에서 차례로 읽는 geometry feature. 전체를 메모리에 올리지 않는다.
+
+    ``features``는 한 번만 돌 수 있다. ``rows``는 ``features``가 낼 개수다.
+    """
+
+    member_name: str | None
+    crs: str | None
+    headers: tuple[str, ...]
+    rows: int
+    features: Iterator[GeoFeature]
+
+
+@dataclass(frozen=True, slots=True)
+class FeatureSource:
+    """``read_geo_records``가 읽는 feature. SHP와 CSV를 같은 모양으로 준다.
+
+    ``features``는 한 번만 돌 수 있다. ``header_sets``는 행마다의 속성 이름이다.
+    """
+
+    rows: int
+    header_sets: Iterable[Iterable[str]]
+    features: Iterable[GeoFeature]
+
+
+def open_features(
+    dataset: FileDataset,
+    data: bytes,
+    *,
+    source_crs: str | None = None,
+    target_crs: str | None = WGS84,
+    max_features: int | None = None,
+) -> FeatureSource:
+    """:func:`extract_geometries`와 같은 feature를 CSV이면 한 행씩 읽으면서 준다.
+
+    탐방로 CSV는 좌표마다 한 행이라 90만 행이 넘는다. 모두 객체로 만들어 두면 수 GB가 든다.
+    파일 형식 오류는 feature를 돌기 전에 이 함수에서 난다.
+    """
+
+    source = _read_source(
+        dataset,
+        data,
+        source_crs=source_crs,
+        target_crs=target_crs,
+        max_features=max_features,
+    )
+    if isinstance(source, CsvFeatures):
+        header_sets = itertools.repeat(dict.fromkeys(source.headers), source.rows)
+        return FeatureSource(source.rows, header_sets, source.features)
+    return FeatureSource(
+        len(source.features),
+        (feature.as_dict for feature in source.features),
+        source.features,
+    )
+
+
 def extract_geometries(
     dataset: FileDataset,
     data: bytes,
@@ -82,24 +141,56 @@ def extract_geometries(
     데이터셋의 일부일 뿐이라는 신호로 결과에 남긴다.
     """
 
-    if zipfile.is_zipfile(io.BytesIO(data)):
-        collection = _extract_from_zip(
-            dataset,
-            data,
+    source = _read_source(
+        dataset,
+        data,
+        source_crs=source_crs,
+        target_crs=target_crs,
+        max_features=max_features,
+    )
+    if isinstance(source, CsvFeatures):
+        features = tuple(source.features)
+        geometry_type = next(
+            (feature.geometry.type for feature in features if feature.geometry is not None), None
+        )
+        collection = GeoFeatureCollection(
+            dataset_key=dataset.key,
+            data_go_id=dataset.data_go_id,
+            member_name=source.member_name,
+            geometry_type=geometry_type or dataset.geometry_type,
             source_crs=source_crs,
-            target_crs=target_crs,
-            max_features=max_features,
+            crs=source.crs,
+            features=features,
         )
     else:
-        collection = _extract_from_csv_bytes(
+        collection = source
+    return collection.model_copy(update={"truncated": truncated}) if truncated else collection
+
+
+def _read_source(
+    dataset: FileDataset,
+    data: bytes,
+    *,
+    source_crs: str | None,
+    target_crs: str | None,
+    max_features: int | None,
+) -> GeoFeatureCollection | CsvFeatures:
+    if zipfile.is_zipfile(io.BytesIO(data)):
+        return _extract_from_zip(
             dataset,
-            None,
             data,
             source_crs=source_crs,
             target_crs=target_crs,
             max_features=max_features,
         )
-    return collection.model_copy(update={"truncated": truncated}) if truncated else collection
+    return _open_csv(
+        dataset,
+        None,
+        data,
+        source_crs=source_crs,
+        target_crs=target_crs,
+        max_features=max_features,
+    )
 
 
 def _extract_from_zip(
@@ -109,7 +200,7 @@ def _extract_from_zip(
     source_crs: str | None,
     target_crs: str | None,
     max_features: int | None,
-) -> GeoFeatureCollection:
+) -> GeoFeatureCollection | CsvFeatures:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             infolist = archive.infolist()
@@ -152,7 +243,7 @@ def _extract_from_zip(
                     csv_name,
                     remaining_total_bytes=_MAX_TOTAL_UNCOMPRESSED_BYTES,
                 )
-                return _extract_from_csv_bytes(
+                return _open_csv(
                     dataset,
                     csv_name,
                     csv_bytes,
@@ -299,7 +390,7 @@ def _geometry_from_geo_interface(geo: object) -> Geometry | None:
 # ---------------------------------------------------------------------------
 
 
-def _extract_from_csv_bytes(
+def _open_csv(
     dataset: FileDataset,
     member_name: str | None,
     data: bytes,
@@ -307,7 +398,7 @@ def _extract_from_csv_bytes(
     source_crs: str | None,
     target_crs: str | None,
     max_features: int | None,
-) -> GeoFeatureCollection:
+) -> CsvFeatures:
     decoded = _decode_text(data)
     if decoded is None:
         raise KnpsParseError(
@@ -316,7 +407,7 @@ def _extract_from_csv_bytes(
             endpoint=dataset.key,
             failure_kind="geometry",
         )
-    text, _encoding = decoded
+    text, encoding = decoded
     if "\x00" in text:
         raise KnpsParseError(
             f"binary/NUL bytes found in CSV geometry source for dataset {dataset.key}",
@@ -324,8 +415,18 @@ def _extract_from_csv_bytes(
             endpoint=dataset.key,
             failure_kind="geometry",
         )
+    # 디코드한 전체 text는 원본보다 크다. 검사만 하고 놓은 뒤 bytes에서 조금씩 다시 읽는다.
+    del decoded, text
+
+    def read_rows() -> Iterator[list[str]]:
+        # newline은 StringIO와 같은 "\n"이다. 따옴표 안 줄바꿈을 바꾸지 않는다.
+        return csv.reader(io.TextIOWrapper(io.BytesIO(data), encoding=encoding, newline="\n"))
+
+    # 파일 끝까지 먼저 한 번 읽는다. 깨진 CSV는 앞쪽 행을 내주기 전에 실패해야 한다.
     try:
-        rows = list(csv.reader(io.StringIO(text)))
+        counted = read_rows()
+        header_row = next(counted, None)
+        data_rows = sum(1 for _ in counted)
     except csv.Error as error:
         raise KnpsParseError(
             f"failed to parse CSV geometry source for dataset {dataset.key}: {error}",
@@ -333,7 +434,7 @@ def _extract_from_csv_bytes(
             endpoint=dataset.key,
             failure_kind="geometry",
         ) from error
-    if not rows:
+    if header_row is None:
         raise KnpsParseError(
             f"empty CSV geometry source for dataset {dataset.key}",
             provider=dataset.provider,
@@ -341,7 +442,7 @@ def _extract_from_csv_bytes(
             failure_kind="geometry",
         )
 
-    headers = [_clean_header(value, index) for index, value in enumerate(rows[0])]
+    headers = [_clean_header(value, index) for index, value in enumerate(header_row)]
     lowered = [header.strip().lower() for header in headers]
     wkt_index = None if dataset.key == "geosites" else _first_index(lowered, _WKT_HEADERS)
     lon_index = _first_index(lowered, _LON_HEADERS)
@@ -364,34 +465,23 @@ def _extract_from_csv_bytes(
     transform = _build_transform(dataset, source_crs, target_crs)
     crs = source_crs if transform is None else target_crs
 
-    features: list[GeoFeature] = []
-    geometry_type: str | None = None
-    for raw_row in rows[1:]:
-        if max_features is not None and len(features) >= max_features:
-            break
-        geometry = _csv_row_geometry(
-            raw_row, wkt_index, lon_index, lat_index, geosite=dataset.key == "geosites"
-        )
-        if geometry is not None:
-            if transform is not None:
-                geometry = _reproject_geometry(geometry, transform)
-            if geometry_type is None:
-                geometry_type = geometry.type
-        properties = tuple(
-            (header, _stringify(raw_row[index]) if index < len(raw_row) else None)
-            for index, header in enumerate(headers)
-        )
-        features.append(GeoFeature(geometry=geometry, properties=properties))
+    if max_features is not None:
+        data_rows = min(data_rows, max(max_features, 0))
 
-    return GeoFeatureCollection(
-        dataset_key=dataset.key,
-        data_go_id=dataset.data_go_id,
-        member_name=member_name,
-        geometry_type=geometry_type or dataset.geometry_type,
-        source_crs=source_crs,
-        crs=crs,
-        features=tuple(features),
-    )
+    def read_features() -> Iterator[GeoFeature]:
+        for raw_row in itertools.islice(read_rows(), 1, 1 + data_rows):
+            geometry = _csv_row_geometry(
+                raw_row, wkt_index, lon_index, lat_index, geosite=dataset.key == "geosites"
+            )
+            if geometry is not None and transform is not None:
+                geometry = _reproject_geometry(geometry, transform)
+            properties = tuple(
+                (header, _stringify(raw_row[index]) if index < len(raw_row) else None)
+                for index, header in enumerate(headers)
+            )
+            yield GeoFeature(geometry=geometry, properties=properties)
+
+    return CsvFeatures(member_name, crs, tuple(headers), data_rows, read_features())
 
 
 def _csv_row_geometry(
